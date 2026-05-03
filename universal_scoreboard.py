@@ -13,6 +13,7 @@ import socket
 import threading
 import base64
 import ctypes
+import webbrowser
 from datetime import datetime
 try:
     import gspread
@@ -3230,6 +3231,8 @@ class ScoreboardWindow(QWidget):
             val = pct / 100
             act.triggered.connect(lambda checked, v=val: self._set_transparency(v))
 
+        menu.addSeparator()
+        menu.addAction("🔗  View on GitHub", lambda: webbrowser.open("https://github.com/ualkotob/universal-scoreboard"))
         menu.addSeparator()
         menu.addAction("✖  Close", self.close)
 
