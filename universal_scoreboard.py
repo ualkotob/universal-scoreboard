@@ -3,7 +3,11 @@ Universal Scoreboard
 Created by Ramun Flame
 """
 
-VERSION = "14.0"
+VERSION = "15.0"
+
+_GITHUB_REPO   = "ualkotob/universal-scoreboard"
+_API_URL       = f"https://api.github.com/repos/{_GITHUB_REPO}/releases/latest"
+_RELEASES_PAGE = f"https://github.com/{_GITHUB_REPO}/releases"
 
 import sys
 import json
@@ -15,6 +19,11 @@ import base64
 import ctypes
 import webbrowser
 from datetime import datetime
+try:
+    import requests as _requests
+    _requests_available = True
+except ImportError:
+    _requests_available = False
 try:
     import gspread
     from google.oauth2.service_account import Credentials
@@ -291,6 +300,7 @@ if not os.path.exists(CONFIG_PATH) and os.path.exists(_old_cfg):
 
 default_config = {
     "default_settings": None,  # Will store user's custom defaults
+    "skipped_update_tag": "",  # Tag the user said No to on startup check
     "spreadsheet": {
         "selected": {
             "title": "Local Offline Scoreboard",
@@ -557,15 +567,20 @@ class SheetFetcher(QThread):
     """Background thread for fetching Google Sheets data"""
     dataFetched = pyqtSignal(list)
     
-    def __init__(self, sheet):
+    def __init__(self, sheet, lock=None):
         super().__init__()
         self.sheet = sheet
+        self.lock = lock
         self.running = True
     
     def run(self):
         if self.sheet:
             try:
-                data = self.sheet.get_all_values()
+                if self.lock:
+                    with self.lock:
+                        data = self.sheet.get_all_values()
+                else:
+                    data = self.sheet.get_all_values()
                 if data:
                     self.dataFetched.emit(data)
             except Exception as e:
@@ -858,13 +873,13 @@ class ScoreboardWindow(QWidget):
         with self._sheet_lock:
             try:
                 # Fetch all values from the Data sheet (row 1 = header)
-                rows = self.data_sheet.get_all_values()
+                rows = self._api_call_with_retry(self.data_sheet.get_all_values)
                 # Find the player row by matching PLAYER column (col index 0)
                 for i, row in enumerate(rows[1:], start=2):  # 1-based, skip header
                     if row and row[0].strip().lower() == player_name.strip().lower():
                         old_score = float(row[1]) if len(row) > 1 and row[1] else 0.0
                         new_score = old_score + delta
-                        self.data_sheet.update_cell(i, 2, new_score)  # col 2 = POINTS
+                        self._api_call_with_retry(self.data_sheet.update_cell, i, 2, new_score)  # col 2 = POINTS
                         print(f"Data sheet write: {player_name} {old_score} -> {new_score}")
                         return
                 # Player not found — write into first blank row rather than appending past blank rows
@@ -874,11 +889,11 @@ class ScoreboardWindow(QWidget):
                         first_empty = i
                         break
                 if first_empty is not None:
-                    self.data_sheet.update_cell(first_empty, 1, player_name)
-                    self.data_sheet.update_cell(first_empty, 2, delta)
+                    self._api_call_with_retry(self.data_sheet.update_cell, first_empty, 1, player_name)
+                    self._api_call_with_retry(self.data_sheet.update_cell, first_empty, 2, delta)
                     print(f"Data sheet write (new player): {player_name} score={delta}")
                 else:
-                    self.data_sheet.append_row([player_name, delta])
+                    self._api_call_with_retry(self.data_sheet.append_row, [player_name, delta])
                     print(f"Data sheet write (new player): {player_name} score={delta}")
             except Exception as e:
                 self._notify_write_error(e, "write_score_to_sheet")
@@ -890,15 +905,15 @@ class ScoreboardWindow(QWidget):
             return
         with self._sheet_lock:
             try:
-                rows = self.data_sheet.get_all_values()
+                rows = self._api_call_with_retry(self.data_sheet.get_all_values)
                 for i, row in enumerate(rows[1:], start=2):
                     if row and row[0].strip().lower() == player_name.strip().lower():
                         old_score = float(row[1]) if len(row) > 1 and row[1] else 0.0
-                        self.data_sheet.update_cell(i, 2, target_score)
+                        self._api_call_with_retry(self.data_sheet.update_cell, i, 2, target_score)
                         print(f"Data sheet set absolute: {player_name} {old_score} -> {target_score}")
                         return
                 # Player not found – create with target score
-                self.data_sheet.append_row([player_name, target_score])
+                self._api_call_with_retry(self.data_sheet.append_row, [player_name, target_score])
                 print(f"Data sheet set absolute (new player): {player_name} score={target_score}")
             except Exception as e:
                 self._notify_write_error(e, "set_absolute_score_on_sheet")
@@ -910,11 +925,10 @@ class ScoreboardWindow(QWidget):
             return
         with self._sheet_lock:
             try:
-                rows = self.data_sheet.get_all_values()
+                rows = self._api_call_with_retry(self.data_sheet.get_all_values)
                 for i, row in enumerate(rows[1:], start=2):
                     if row and row[0].strip().lower() == player_name.strip().lower():
-                        num_cols = len(row)
-                        self.data_sheet.batch_clear([f'A{i}:Z{i}'])
+                        self._api_call_with_retry(self.data_sheet.batch_clear, [f'A{i}:Z{i}'])
                         print(f"Data sheet blank: '{player_name}' (row {i})")
                         return
                 print(f"remove_player_from_sheet: player '{player_name}' not found")
@@ -928,10 +942,10 @@ class ScoreboardWindow(QWidget):
             return
         with self._sheet_lock:
             try:
-                rows = self.data_sheet.get_all_values()
+                rows = self._api_call_with_retry(self.data_sheet.get_all_values)
                 to_blank = [i for i, row in enumerate(rows[1:], start=2) if row and row[0].strip()]
                 if to_blank:
-                    self.data_sheet.batch_clear([f'A{i}:Z{i}' for i in to_blank])
+                    self._api_call_with_retry(self.data_sheet.batch_clear, [f'A{i}:Z{i}' for i in to_blank])
                     if hasattr(self.data_sheet, '_purge_empty_players'):
                         self.data_sheet._purge_empty_players()
                 print(f"Data sheet: blanked {len(to_blank)} player(s)")
@@ -945,10 +959,10 @@ class ScoreboardWindow(QWidget):
             return
         with self._sheet_lock:
             try:
-                rows = self.data_sheet.get_all_values()
+                rows = self._api_call_with_retry(self.data_sheet.get_all_values)
                 for i, row in enumerate(rows[1:], start=2):
                     if row and row[0].strip().lower() == old_name.strip().lower():
-                        self.data_sheet.update_cell(i, 1, new_name)
+                        self._api_call_with_retry(self.data_sheet.update_cell, i, 1, new_name)
                         print(f"Data sheet rename: '{old_name}' -> '{new_name}'")
                         return
                 print(f"rename_player_on_sheet: player '{old_name}' not found")
@@ -1025,19 +1039,19 @@ class ScoreboardWindow(QWidget):
             return
         with self._sheet_lock:
             try:
-                rows = self.player_colors_sheet.get_all_values()
+                rows = self._api_call_with_retry(self.player_colors_sheet.get_all_values)
                 for i, row in enumerate(rows[1:], start=2):
                     if row and row[0].strip().lower() == player_name.strip().lower():
-                        self.player_colors_sheet.update(f"B{i}:C{i}", [[bg_color, text_color]])
+                        self._api_call_with_retry(self.player_colors_sheet.update, f"B{i}:C{i}", [[bg_color, text_color]])
                         print(f"Player Colors updated: '{player_name}' bg={bg_color!r} text={text_color!r}")
                         return
                 # Not found — fill a blank-name row first, otherwise append new row
                 for i, row in enumerate(rows[1:], start=2):
                     if not row or not row[0].strip():
-                        self.player_colors_sheet.update(f"A{i}:C{i}", [[player_name, bg_color, text_color]])
+                        self._api_call_with_retry(self.player_colors_sheet.update, f"A{i}:C{i}", [[player_name, bg_color, text_color]])
                         print(f"Player Colors filled blank row: '{player_name}' bg={bg_color!r} text={text_color!r}")
                         return
-                self.player_colors_sheet.append_row([player_name, bg_color, text_color])
+                self._api_call_with_retry(self.player_colors_sheet.append_row, [player_name, bg_color, text_color])
                 print(f"Player Colors new entry: '{player_name}' bg={bg_color!r} text={text_color!r}")
             except Exception as e:
                 self._notify_write_error(e, "write_player_color_to_sheet")
@@ -1049,7 +1063,7 @@ class ScoreboardWindow(QWidget):
             return
         with self._sheet_lock:
             try:
-                rows = self.data_sheet.get_all_values()
+                rows = self._api_call_with_retry(self.data_sheet.get_all_values)
                 if not rows:
                     return
                 headers = [h.upper() for h in rows[0]]
@@ -1062,7 +1076,7 @@ class ScoreboardWindow(QWidget):
                 for i, row in enumerate(rows[1:], start=2):
                     row_player = row[player_col].strip() if len(row) > player_col else ""
                     if row_player.lower() == player_name.strip().lower():
-                        self.data_sheet.update_cell(i, team_col + 1, team_name)
+                        self._api_call_with_retry(self.data_sheet.update_cell, i, team_col + 1, team_name)
                         print(f"Team set: '{player_name}' -> '{team_name}'")
                         return
                 print(f"set_team_on_sheet: player '{player_name}' not found")
@@ -1173,7 +1187,7 @@ class ScoreboardWindow(QWidget):
 
         with self._sheet_lock:
             try:
-                rows = self.data_sheet.get_all_values()
+                rows = self._api_call_with_retry(self.data_sheet.get_all_values)
             except Exception as e:
                 self._notify_write_error(e, "archive_current_session get Data")
                 return False
@@ -1241,21 +1255,21 @@ class ScoreboardWindow(QWidget):
             try:
                 if hasattr(self.past_sessions_sheet, "append_rows"):
                     try:
-                        self.past_sessions_sheet.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+                        self._api_call_with_retry(self.past_sessions_sheet.append_rows, rows_to_append, value_input_option="USER_ENTERED")
                     except TypeError:
-                        self.past_sessions_sheet.append_rows(rows_to_append)
+                        self._api_call_with_retry(self.past_sessions_sheet.append_rows, rows_to_append)
                 else:
                     for row_data in rows_to_append:
                         try:
-                            self.past_sessions_sheet.append_row(row_data, value_input_option="USER_ENTERED")
+                            self._api_call_with_retry(self.past_sessions_sheet.append_row, row_data, value_input_option="USER_ENTERED")
                         except TypeError:
-                            self.past_sessions_sheet.append_row(row_data)
+                            self._api_call_with_retry(self.past_sessions_sheet.append_row, row_data)
             except Exception as e:
                 self._notify_write_error(e, "archive_current_session append")
                 return False
 
             try:
-                self.data_sheet.batch_clear([f"A{r}:Z{r}" for r in rows_to_clear])
+                self._api_call_with_retry(self.data_sheet.batch_clear, [f"A{r}:Z{r}" for r in rows_to_clear])
                 # For local offline stores: remove placeholder rows left by batch_clear
                 if hasattr(self.data_sheet, '_purge_empty_players'):
                     self.data_sheet._purge_empty_players()
@@ -1300,27 +1314,57 @@ class ScoreboardWindow(QWidget):
         print(f"Archived {len(rows_to_append)} row(s) to Past Sessions for host '{host_name}'.")
         return True
 
-    def _emit_team_names(self):
-        """Fetch team names from the Teams sheet and push to web clients."""
+    def _write_team_names_file(self):
+        """Fetch team names from the Teams sheet and write to scoreboard_teams.json."""
         try:
-            import web_server as _ws
             ts = self.teams_sheet
-            if not ts:
-                _ws.push_teams([])
-                return
-            rows = ts.get_all_values()
-            if not rows:
-                _ws.push_teams([])
-                return
-            header = [h.strip().upper() for h in rows[0]]
-            col = header.index("TEAM") if "TEAM" in header else 0
-            names = [row[col].strip() for row in rows[1:] if len(row) > col and row[col].strip()]
-            _ws.push_teams(names)
+            names = []
+            if ts:
+                rows = ts.get_all_values()
+                if rows:
+                    header = [h.strip().upper() for h in rows[0]]
+                    col = header.index("TEAM") if "TEAM" in header else 0
+                    names = [row[col].strip() for row in rows[1:] if len(row) > col and row[col].strip()]
+            path = os.path.join(SCOREBOARD_DATA_DIR, "scoreboard_teams.json")
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(names, f, ensure_ascii=False)
         except Exception as e:
-            print(f"_emit_team_names error: {e}")
+            print(f"_write_team_names_file error: {e}")
+
+    def _api_call_with_retry(self, func, *args, max_retries=3):
+        """Execute a sheet API call with exponential backoff on transient errors."""
+        for attempt in range(max_retries + 1):
+            try:
+                result = func(*args)
+                # Reset error counter on any successful API call
+                self._consecutive_sheet_errors = 0
+                return result
+            except Exception as e:
+                err_str = str(e).lower()
+                is_transient = any(x in err_str for x in [
+                    '429', 'quota', 'rate', '500', '503', '502', 'timeout', 'connection'
+                ])
+                if is_transient and attempt < max_retries:
+                    wait_time = (2 ** attempt) + random.uniform(0, 1)
+                    print(f"Sheet API transient error (attempt {attempt + 1}/{max_retries}): {e}. Retrying in {wait_time:.1f}s...")
+                    time.sleep(wait_time)
+                else:
+                    raise
+
+    def _try_reconnect_sheet(self):
+        """Attempt to reconnect to the sheet after persistent write errors."""
+        print("Attempting sheet reconnect after persistent errors...")
+        self._reconnect_scheduled = False
+        self._consecutive_sheet_errors = 0
+        self.connect_sheet()
 
     def _notify_write_error(self, e, context=""):
         print(f"{context + ': ' if context else ''}Error: {e}")
+        self._consecutive_sheet_errors += 1
+        if self._consecutive_sheet_errors >= 3 and not self._reconnect_scheduled:
+            print(f"Sheet write errors hit {self._consecutive_sheet_errors} consecutive failures — scheduling reconnect...")
+            self._reconnect_scheduled = True
+            QTimer.singleShot(2000, self._try_reconnect_sheet)
 
     def __init__(self):
         super().__init__()
@@ -1381,6 +1425,8 @@ class ScoreboardWindow(QWidget):
         self.initial_load = True  # Flag to skip highlights/popups on first load
         self.extended_stats_saved_position = None  # Save position before extended stats causes resize
         self._sheet_lock = threading.Lock()  # Serialize all Data sheet read-modify-write operations
+        self._consecutive_sheet_errors = 0   # Count consecutive sheet write failures
+        self._reconnect_scheduled = False       # Whether a reconnect is already queued
         self.submitted_names: set = set()  # Player names that have submitted a web answer this round
         self.buzz_order: dict = {}             # Player name -> buzz rank (1-based) for buzzer rounds
         self.served_names: set = set()      # Player names who were served the current question (show ?)
@@ -1872,7 +1918,10 @@ class ScoreboardWindow(QWidget):
 
         self._apply_pending_color_commands()
 
-        self.fetcher = SheetFetcher(self.sheet)
+        # Pass the sheet lock to the fetcher so reads and writes are serialized
+        # through the same lock — preventing concurrent access to the gspread HTTP session.
+        is_offline = self.config["spreadsheet"]["selected"].get("offline", False)
+        self.fetcher = SheetFetcher(self.sheet, self._sheet_lock if not is_offline else None)
         self.fetcher.dataFetched.connect(self.on_data_fetched)
         self.fetcher.start()
 
@@ -3153,6 +3202,7 @@ class ScoreboardWindow(QWidget):
         )
         menu = QMenu(self)
         menu.setStyleSheet(_MENU_STYLE)
+        menu.setToolTipsVisible(True)
 
         _HWND_NOTOPMOST = -2
         _HWND_TOPMOST   = -1
@@ -3180,30 +3230,36 @@ class ScoreboardWindow(QWidget):
             w = w.parentWidget()
         if player_name:
             copy_act = menu.addAction(f"Copy \"{player_name}\"")
+            copy_act.setToolTip("Copy this player's name to the clipboard.")
             copy_act.triggered.connect(lambda: QApplication.clipboard().setText(player_name))
             menu.addSeparator()
 
-        menu.addAction("⚙  Settings",     self.show_config_popup)
-        menu.addAction("🎮  Control Panel", self.show_player_manager)
+        settings_act = menu.addAction(f"⚙ Open Settings  (v{VERSION})", self.show_config_popup)
+        settings_act.setToolTip("Open the scoreboard appearance and behaviour settings.")
+        cp_act = menu.addAction("🎮 Open Control Panel", self.show_player_manager)
+        cp_act.setToolTip("Open the player management control panel.")
         menu.addSeparator()
 
         # Toggle actions — checked state reflects current status
         _CHECKED_STYLE = "QMenu::item:checked { background:#1a3550; color:#7ec8e3; font-weight:bold; }"
         menu.setStyleSheet(_MENU_STYLE + _CHECKED_STYLE)
 
-        end_act = menu.addAction("End Stats")
-        end_act.setCheckable(True)
-        end_act.setChecked(bool(self.end_toggle))
-        end_act.triggered.connect(self.toggle_end_stats)
-
-        ext_act = menu.addAction("Extended Stats")
+        ext_act = menu.addAction("📊  Toggle Extended Stats")
         ext_act.setCheckable(True)
         ext_act.setChecked(bool(self.extended_stats))
+        ext_act.setToolTip("Show additional data columns from the spreadsheet alongside scores.")
         ext_act.triggered.connect(self.toggle_extended_stats)
+    
+        end_act = menu.addAction("🏁  Toggle End Stats")
+        end_act.setCheckable(True)
+        end_act.setChecked(bool(self.end_toggle))
+        end_act.setToolTip("Show extended information, while maximizing the scoreboard and hiding the rules.")
+        end_act.triggered.connect(self.toggle_end_stats)
 
-        sc_act = menu.addAction("⌨  Shortcuts")
+        sc_act = menu.addAction("⌨  Toggle Shortcuts")
         sc_act.setCheckable(True)
         sc_act.setChecked(bool(self.global_shortcuts_enabled))
+        sc_act.setToolTip("Enable or disable global keyboard shortcuts (e.g. C, +, -, arrow keys).")
         sc_act.triggered.connect(self.toggle_global_shortcuts)
 
         menu.addSeparator()
@@ -3211,36 +3267,208 @@ class ScoreboardWindow(QWidget):
         # Scale submenu — current level highlighted
         scale_menu = menu.addMenu("🔍  Scale")
         scale_menu.setStyleSheet(_MENU_STYLE + _CHECKED_STYLE)
+        scale_menu.setToolTipsVisible(True)
         for i, lvl in enumerate(self.scaling_levels):
             lbl = f"{int(lvl * 100)}%"
             act = scale_menu.addAction(lbl)
             act.setCheckable(True)
             act.setChecked(i == self.current_scale_index)
+            act.setToolTip(f"Set the scoreboard scale to {int(lvl * 100)}%.")
             idx = i  # capture
             act.triggered.connect(lambda checked, x=idx: self._set_scale_index(x))
 
         # Opacity submenu — steps of 10%, current level highlighted
         opacity_menu = menu.addMenu("🔆  Opacity")
         opacity_menu.setStyleSheet(_MENU_STYLE + _CHECKED_STYLE)
+        opacity_menu.setToolTipsVisible(True)
         current_trans = self.config['style']['default_transparency']['selected']
         current_pct = int(round(current_trans * 100 / 10)) * 10  # nearest 10%
         for pct in range(100, 0, -10):
             act = opacity_menu.addAction(f"{pct}%")
             act.setCheckable(True)
             act.setChecked(pct == current_pct)
+            act.setToolTip(f"Set scoreboard opacity to {pct}%.")
             val = pct / 100
             act.triggered.connect(lambda checked, v=val: self._set_transparency(v))
 
         menu.addSeparator()
-        menu.addAction("🔗  View on GitHub", lambda: webbrowser.open("https://github.com/ualkotob/universal-scoreboard"))
+        screenshot_menu = menu.addMenu("📷  Screenshot")
+        screenshot_menu.setStyleSheet(_MENU_STYLE)
+        screenshot_menu.setToolTipsVisible(True)
+        fs_act = screenshot_menu.addAction("Fullscreen", self._screenshot_fullscreen)
+        fs_act.setToolTip("Capture the entire screen and copy it to the clipboard.")
+        sb_rules_act = screenshot_menu.addAction("Scoreboard (with rules)", self._screenshot_scoreboard_with_rules)
+        sb_rules_act.setToolTip("Capture the scoreboard including the rules section and copy it to the clipboard.")
+        sb_act = screenshot_menu.addAction("Scoreboard (without rules)", self._screenshot_scoreboard)
+        sb_act.setToolTip("Capture just the scoreboard area (rules excluded) and copy it to the clipboard.")
+
         menu.addSeparator()
-        menu.addAction("✖  Close", self.close)
+        gh_act = menu.addAction("🔗  View on GitHub", lambda: webbrowser.open("https://github.com/ualkotob/universal-scoreboard"))
+        gh_act.setToolTip("Open the project's GitHub repository in your browser.")
+        upd_act = menu.addAction("🔄  Check for Updates", lambda: self.check_for_update(silent_if_current=False))
+        upd_act.setToolTip("Check GitHub for a newer version of Universal Scoreboard.")
+        menu.addSeparator()
+        close_act = menu.addAction("✖  Close", self.close)
+        close_act.setToolTip("Close the scoreboard.")
 
         menu.exec(global_pos)
 
         # Restore topmost
         ctypes.windll.user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOSIZE | _SWP_NOMOVE)
         self.stay_on_top_timer.start()
+
+    def _screenshot_fullscreen(self):
+        """Capture the full primary screen and copy to clipboard."""
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        pixmap = screen.grabWindow(0)
+        QApplication.clipboard().setPixmap(pixmap)
+
+    def _screenshot_scoreboard_with_rules(self):
+        """Capture the full scoreboard window (including rules) and copy to clipboard."""
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        pos = self.mapToGlobal(QPoint(0, 0))
+        pixmap = screen.grabWindow(0, pos.x(), pos.y(), self.width(), self.height())
+        QApplication.clipboard().setPixmap(pixmap)
+
+    def _screenshot_scoreboard(self):
+        """Capture the scoreboard area (excluding rules) and copy to clipboard."""
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        pos = self.mapToGlobal(QPoint(0, 0))
+        w, h = self.width(), self.height()
+
+        # Find the bottom edge of the rules section (in window-local coords)
+        crop_top = 0
+        for widget in (getattr(self, 'rules_title', None), getattr(self, 'rules_text_container', None)):
+            if widget and widget.isVisible() and widget.height() > 0:
+                bottom_in_window = widget.mapTo(self, QPoint(0, widget.height())).y()
+                crop_top = max(crop_top, bottom_in_window)
+
+        pixmap = screen.grabWindow(0, pos.x(), pos.y() + crop_top, w, h - crop_top)
+        QApplication.clipboard().setPixmap(pixmap)
+
+    # ── Self-update ──────────────────────────────────────────────────────────
+
+    def _fetch_latest_release(self):
+        """Return (tag, download_url, body) for the latest GitHub release, or raise."""
+        resp = _requests.get(_API_URL, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        tag  = data.get("tag_name", "")
+        body = data.get("body", "").strip()
+        url  = next(
+            (a["browser_download_url"] for a in data.get("assets", [])
+             if a["name"] == "universal_scoreboard.exe"),
+            None,
+        )
+        return tag, url, body
+
+    def check_for_update(self, silent_if_current=True):
+        """Check GitHub for a newer release; prompt to install if found."""
+        if not _requests_available:
+            if not silent_if_current:
+                from PyQt6.QtWidgets import QMessageBox
+                QMessageBox.warning(self, "Update Check", "The 'requests' library is not installed.\nCannot check for updates.")
+            return
+
+        # Manual check clears any previously skipped tag so it always prompts
+        if not silent_if_current:
+            self.config["skipped_update_tag"] = ""
+        self._update_check_was_silent = silent_if_current
+
+        def _worker():
+            try:
+                tag, url, body = self._fetch_latest_release()
+                if not tag:
+                    if not silent_if_current:
+                        self.command_signal.execute.emit("_update_dialog", ("error", "No release tag found.", None, ""))
+                    return
+                def _norm(v):
+                    try:
+                        return tuple(int(x) for x in v.lstrip("v").split("."))
+                    except ValueError:
+                        return (0,)
+                if _norm(tag) <= _norm(VERSION):
+                    if not silent_if_current:
+                        self.command_signal.execute.emit("_update_dialog", ("up_to_date", tag, None, ""))
+                    return
+                if silent_if_current and tag == self.config.get("skipped_update_tag", ""):
+                    return
+                self.command_signal.execute.emit("_update_dialog", ("available", tag, url, body))
+            except Exception as e:
+                if not silent_if_current:
+                    self.command_signal.execute.emit("_update_dialog", ("error", str(e), None, ""))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_up_to_date_dialog(self, tag):
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.information(self, "Scoreboard Up to Date",
+                                f"You are already on the latest version ({tag}).")
+
+    def _show_update_error(self, msg):
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.warning(self, "Update Check Failed",
+                            f"Could not check for updates:\n{msg}\n\nDownload manually:\n{_RELEASES_PAGE}")
+
+    def _prompt_install_update(self, tag, url, body="", is_startup=False):
+        from PyQt6.QtWidgets import QMessageBox
+        changelog = f"\n\nChangelog:\n{body[:600]}{'…' if len(body) > 600 else ''}" if body else ""
+        if not getattr(sys, 'frozen', False):
+            result = QMessageBox.question(
+                self, "Update Available",
+                f"A new version of Universal Scoreboard is available!\n\nVersion: {tag}{changelog}\n\n"
+                "Open the GitHub releases page to download it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if result == QMessageBox.StandardButton.Yes:
+                webbrowser.open(_RELEASES_PAGE)
+            elif is_startup:
+                self.config["skipped_update_tag"] = tag
+                self.save_config()
+            return
+        result = QMessageBox.question(
+            self, "Update Available",
+            f"A new version of Universal Scoreboard is available!\n\nVersion: {tag}{changelog}\n\n"
+            "Download and install it now?\n",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if result == QMessageBox.StandardButton.Yes:
+            if url:
+                threading.Thread(target=self._install_update, args=(tag, url), daemon=True).start()
+            else:
+                webbrowser.open(_RELEASES_PAGE)
+        elif is_startup:
+            self.config["skipped_update_tag"] = tag
+            self.save_config()
+
+    def _install_update(self, tag, url):
+        """Download the new exe, rename the running one aside, put the new one in
+        its place, then quit.  Windows locks running exes against
+        *overwriting* but allows *renaming*, so we rename first."""
+        dest = os.path.abspath(sys.executable)
+        tmp  = dest + ".tmp"
+        old  = dest + ".old"
+        try:
+            with _requests.get(url, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            try:
+                os.replace(dest, old)
+            except OSError as e:
+                raise OSError(f"Could not rename running exe: {e}") from e
+            os.replace(tmp, dest)
+            print(f"Updated to {tag}. Please relaunch the scoreboard.")
+            self.command_signal.execute.emit("_update_installed", tag)
+        except Exception as e:
+            for path in (tmp,):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            self.command_signal.execute.emit("_update_dialog", ("error", str(e), None))
 
     def _adjust_transparency(self, delta):
         current = self.config['style']['default_transparency']['selected']
@@ -3636,7 +3864,7 @@ class ScoreboardWindow(QWidget):
             if data and len(data) == 2:
                 threading.Thread(target=self.set_team_on_sheet, args=(data[0], data[1]), daemon=True).start()
         elif command == "get_team_names":
-            threading.Thread(target=self._emit_team_names, daemon=True).start()
+            threading.Thread(target=self._write_team_names_file, daemon=True).start()
         elif command == "rename_player":
             if data and len(data) == 2:
                 threading.Thread(target=self.rename_player_on_sheet, args=(data[0], data[1]), daemon=True).start()
@@ -3684,6 +3912,24 @@ class ScoreboardWindow(QWidget):
                 self.transfer_player_name(data[0], data[1])
         elif command == "manager":
             self.show_player_manager()
+        elif command == "check_update":
+            self.check_for_update(silent_if_current=False)
+        elif command == "_update_dialog":
+            kind, tag, url, body = data
+            if kind == "up_to_date":
+                self._show_up_to_date_dialog(tag)
+            elif kind == "available":
+                is_startup = getattr(self, '_update_check_was_silent', False)
+                self._prompt_install_update(tag, url, body, is_startup=is_startup)
+            elif kind == "error":
+                self._show_update_error(tag)
+        elif command == "_update_installed":
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.information(
+                self, "Scoreboard Updated",
+                f"Updated to version {data}!\n\nThe scoreboard will now close.\nPlease relaunch it.",
+            )
+            QApplication.quit()
         elif command == "quit":
             QApplication.quit()
         elif command == "spawn_emoji":
@@ -3824,6 +4070,42 @@ class ConfigDialog(QDialog):
         h.addWidget(slider)
         h.addWidget(value_lbl)
         return w
+
+    def _sync_label_tooltips(self, grid):
+        """Copy each content widget's tooltip onto the QLabel in column 0 of the same row."""
+        def _find_tip(item):
+            if item is None:
+                return ''
+            w = item.widget()
+            if w is not None:
+                tip = w.toolTip()
+                if tip:
+                    return tip
+                lay = w.layout()
+                if lay is not None:
+                    for i in range(lay.count()):
+                        t = _find_tip(lay.itemAt(i))
+                        if t:
+                            return t
+            lay = item.layout()
+            if lay is not None:
+                for i in range(lay.count()):
+                    t = _find_tip(lay.itemAt(i))
+                    if t:
+                        return t
+            return ''
+
+        for row in range(grid.rowCount()):
+            label_item = grid.itemAtPosition(row, 0)
+            content_item = grid.itemAtPosition(row, 1)
+            if label_item is None or content_item is None:
+                continue
+            label_widget = label_item.widget()
+            if not isinstance(label_widget, QLabel):
+                continue
+            tip = _find_tip(content_item)
+            if tip:
+                label_widget.setToolTip(tip)
 
     def _time_input(self, ms_value):
         """Return (layout, QLineEdit) for a time value stored as ms, edited as seconds."""
@@ -4309,28 +4591,18 @@ class ConfigDialog(QDialog):
         self.combos['highlight_time'] = ht_inp
 
     def _build_control_panel_section(self, sec, tt):
-        # Toggle: show/hide the Scoreboard Control Panel window (persisted)
-        # Use actual dialog state so the checkbox always reflects reality
-        is_open = (self.parent_window is not None and self.parent_window.active_player_manager is not None)
-        cp_open_cb = QCheckBox("Show Control Panel")
-        cp_open_cb.setChecked(is_open)
-        cp_open_cb.setToolTip("Show or hide the Scoreboard Control Panel window.\nWhen checked, the window reopens on startup.")
+        # Toggle: open the Control Panel on startup
+        open_on_startup = bool(self.config['style'].get('control_panel_open', {}).get('selected', False))
+        cp_open_cb = QCheckBox("Open Control Panel on Startup")
+        cp_open_cb.setChecked(open_on_startup)
+        cp_open_cb.setToolTip("When checked, the Control Panel window will open automatically on startup.")
         self.combos['control_panel_open'] = cp_open_cb
         def on_cp_toggle(state):
-            show = bool(state)
-            self.config['style']['control_panel_open']['selected'] = show
+            val = bool(state)
+            self.config['style']['control_panel_open']['selected'] = val
             if self.parent_window:
-                self.parent_window.config['style']['control_panel_open']['selected'] = show
+                self.parent_window.config['style']['control_panel_open']['selected'] = val
                 self.parent_window.save_config()
-                if show:
-                    self.parent_window.show_player_manager()
-                else:
-                    mgr = self.parent_window.active_player_manager
-                    if mgr:
-                        try:
-                            mgr.close()
-                        except RuntimeError:
-                            pass
         cp_open_cb.stateChanged.connect(on_cp_toggle)
         cp_top_cb = QCheckBox("Keep Panel On Top")
         cp_top_cb.setChecked(bool(self.config['style'].get('control_panel_on_top', {}).get('selected', False)))
@@ -4711,6 +4983,7 @@ class ConfigDialog(QDialog):
         self._build_scores_section(sec, tooltips)
         self._build_highlights_section(sec, tooltips)
         row = sec.row
+        self._sync_label_tooltips(grid)
 
         layout = QVBoxLayout()
         layout.addLayout(grid)
@@ -4738,6 +5011,7 @@ class ConfigDialog(QDialog):
         popup_sec.grid = popup_grid
         popup_sec.row = 0
         self._build_popups_section(popup_sec, tooltips)
+        self._sync_label_tooltips(popup_grid)
 
         layout.addWidget(popup_body)
 
@@ -4770,6 +5044,7 @@ class ConfigDialog(QDialog):
         cp_sec.grid = cp_grid
         cp_sec.row = 0
         self._build_control_panel_section(cp_sec, tooltips)
+        self._sync_label_tooltips(cp_grid)
 
         layout.addWidget(cp_body)
 
@@ -7208,23 +7483,11 @@ class PlayerManagerDialog(QDialog):
             self.sb.config['control_panel_position'] = {"x": pos.x(), "y": pos.y()}
         except Exception:
             pass
-        # Mark as closed in config so it won't reopen on next startup
-        # Skip this when the whole application is closing — the open state should be preserved
+        # Save position change without touching control_panel_open —
+        # that setting is purely an "open on startup" preference, not live state
         try:
             if not self.sb._app_closing:
-                self.sb.config['style']['control_panel_open']['selected'] = False
                 self.sb.save_config()
-        except Exception:
-            pass
-        # Uncheck the toggle in any open settings dialog
-        try:
-            dlg = self.sb.active_settings_dialog
-            if dlg:
-                cb = dlg.combos.get('control_panel_open')
-                if cb:
-                    cb.blockSignals(True)
-                    cb.setChecked(False)
-                    cb.blockSignals(False)
         except Exception:
             pass
         event.accept()
@@ -7931,6 +8194,8 @@ def listen_for_commands(window):
                     window.command_signal.execute.emit("set_skip_grant", player_name)
             elif data == "[SKIP_GRANT_CLEAR]":
                 window.command_signal.execute.emit("clear_skip_grant", None)
+            elif data == "check_update":
+                window.command_signal.execute.emit("check_update", None)
             elif data == "quit":
                 window.command_signal.execute.emit("quit", None)
             elif "[EMOJI]" in data:
@@ -7991,14 +8256,26 @@ def main():
         window.setWindowIcon(app_icon)
     window.show()
 
-    # Auto-open the control panel if it was open last session
+    # Clean up any leftover .old exe from a previous self-update
+    if getattr(sys, 'frozen', False):
+        _old_exe = sys.executable + ".old"
+        try:
+            if os.path.exists(_old_exe):
+                os.remove(_old_exe)
+        except OSError:
+            pass
+
+    # Auto-open the control panel if configured to open on startup
     if window.config['style'].get('control_panel_open', {}).get('selected', False):
         window.show_player_manager()
     
     # Start command listener in background
     command_thread = threading.Thread(target=listen_for_commands, args=(window,), daemon=True)
     command_thread.start()
-    
+
+    # Silently check for updates shortly after startup
+    QTimer.singleShot(5000, lambda: window.check_for_update(silent_if_current=True))
+
     # Global keyboard shortcuts
     def on_release(key):
         if window.global_shortcuts_enabled:
