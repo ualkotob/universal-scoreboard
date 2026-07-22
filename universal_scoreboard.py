@@ -3,7 +3,7 @@ Universal Scoreboard
 Created by Ramun Flame
 """
 
-VERSION = "15.0"
+VERSION = "16.0"
 
 _GITHUB_REPO   = "ualkotob/universal-scoreboard"
 _API_URL       = f"https://api.github.com/repos/{_GITHUB_REPO}/releases/latest"
@@ -44,7 +44,7 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout,
                              QInputDialog, QCheckBox, QSlider, QToolTip,
                              QGraphicsOpacityEffect, QTableWidget, QTableWidgetItem,
                              QProgressDialog, QTreeWidget, QTreeWidgetItem,
-                             QHeaderView, QMenu,
+                             QHeaderView, QMenu, QTabWidget,
                              QCompleter, QColorDialog)
 from PyQt6.QtCore import Qt, QPoint, QTimer, pyqtSignal, QObject, QThread, QStringListModel, QModelIndex
 from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QPen, QFontMetrics, QFontDatabase, QPainterPath, QBrush, QClipboard, QIcon, QPixmap
@@ -370,6 +370,7 @@ default_config = {
         "score_column_width": {"selected": 40},
         "name_column_width": {"selected": 80},
         "control_panel_open": {"selected": False},
+        "player_sort": {"selected": "points"},
         "control_panel_scale": {"selected": 110},
         "control_panel_width": {"selected": 400},
         "default_alignment": {
@@ -974,14 +975,19 @@ class ScoreboardWindow(QWidget):
         try:
             players = []
             if self.cached_data and len(self.cached_data) > 2:
+                # Export the TEAM column whenever the sheet actually has one.
+                # The has_teams display flag flips off when no player has a
+                # team yet; gating the export on it blanked team data and
+                # forced consumers to re-read the spreadsheet themselves.
+                _hdr = [str(h or '').strip().upper() for h in (self.cached_data[0] or [])]
+                _team_idx = _hdr.index("TEAM") if "TEAM" in _hdr else (2 if self.has_teams else -1)
                 for row in self.cached_data[2:]:
                     if len(row) >= 2 and row[1]:
                         try:
                             score = float(row[0]) if row[0] != "" else 0.0
                         except (ValueError, TypeError):
                             score = 0.0
-                        # Only include team when the scoreboard itself considers teams active
-                        team = str(row[2]).strip() if (self.has_teams and len(row) > 2) else ""
+                        team = str(row[_team_idx]).strip() if (_team_idx >= 0 and len(row) > _team_idx) else ""
                         players.append({"name": str(row[1]), "score": score, "team": team})
             delta_buttons = self.config['style'].get('delta_buttons', {}).get('selected', '-1,+1,+2,+3')
             payload = {"players": players, "delta_buttons": delta_buttons}
@@ -1431,6 +1437,7 @@ class ScoreboardWindow(QWidget):
         self.buzz_order: dict = {}             # Player name -> buzz rank (1-based) for buzzer rounds
         self.served_names: set = set()      # Player names who were served the current question (show ?)
         self.skip_granted_name: str = ''    # Player name currently granted a skip (show >>?)
+        self.buzzer_locked_names: set = set()  # Player names whose web buzzers are disabled
         self._emoji_popups: list = []       # Active floating emoji animations
         self._emoji_pending = deque()       # Pending emoji events waiting to spawn
         self._emoji_last_accept = {}        # Per-player last accepted timestamp (anti-spam)
@@ -2623,6 +2630,10 @@ class ScoreboardWindow(QWidget):
                             teams[team_name] = []
                         teams[team_name].append(row)
                 
+                # Display the shared column headers once above all team groups
+                self._add_column_header_row(header_row, current_row, max_cols, score_font, excluded_cols)
+                current_row += 1
+
                 # Display teams
                 for team_name, team_players in teams.items():
                     # Team header with background color
@@ -2673,64 +2684,6 @@ class ScoreboardWindow(QWidget):
                     team_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
                     self.score_grid.addWidget(team_label, current_row, 0, 1, max_cols)
                     self.score_labels.append(team_label)
-                    current_row += 1
-                    
-                    # Add column headers for this team
-                    header_bold = self.config['style'].get('header_bold', {}).get('selected', True)
-                    header_underline = self.config['style'].get('header_underline', {}).get('selected', True)
-                    center_headers = self.config['style'].get('center_headers', {}).get('selected', False)
-                    
-                    for j in range(max_cols):
-                        if j >= len(header_row):
-                            continue
-                        
-                        # Skip excluded columns
-                        display_col = 0
-                        actual_col = -1
-                        for col_idx in range(len(header_row)):
-                            if col_idx in excluded_cols:
-                                continue
-                            if display_col == j:
-                                actual_col = col_idx
-                                break
-                            display_col += 1
-                        
-                        if actual_col < 0:
-                            continue
-                        
-                        label = OutlinedLabel(header_row[actual_col])
-                        score_scale = self.config['style'].get('score_scale', {}).get('selected', 100) / 100.0
-                        font_weight = QFont.Weight.Bold if header_bold else QFont.Weight.Normal
-                        label.setFont(QFont(score_font, int(20 * self.scaling_factor * score_scale), font_weight))
-                        label.setStyleSheet(self.get_text_style(underline=header_underline))
-                        
-                        if j == 0:
-                            # Center headers if setting is enabled, otherwise right-align
-                            if center_headers:
-                                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                            else:
-                                label.setAlignment(Qt.AlignmentFlag.AlignRight)
-                            # Use pre-calculated max score width for consistency
-                            label.setFixedWidth(self.score_column_width)
-                        elif j == 1:
-                            # Center headers if setting is enabled
-                            if center_headers:
-                                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                            else:
-                                label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-                        else:
-                            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                            # Calculate width based on header text
-                            metrics = QFontMetrics(label.font())
-                            text_width = metrics.horizontalAdvance(header_row[actual_col])
-                            # Add padding (2.5px on each side) - font is already scaled, don't scale again
-                            column_width = int(text_width + 5)
-                            # Store for data rows to use
-                            self.extended_stats_widths[j] = column_width
-                            label.setFixedWidth(column_width)
-                        
-                        self.score_grid.addWidget(label, current_row, j)
-                        self.score_labels.append(label)
                     current_row += 1
                     
                     # Filter out zero scores if setting is enabled
@@ -2808,6 +2761,32 @@ class ScoreboardWindow(QWidget):
                 if self.width() <= screen.width() and self.height() <= screen.height():
                     self._keep_on_screen()
     
+    def current_screen_geometry(self):
+        """Geometry of the screen the scoreboard is currently on (falls back to primary).
+
+        Popups and the popup-area selector are positioned relative to this so they
+        follow the scoreboard onto secondary monitors instead of the main screen.
+        If the scoreboard has drifted off all available screens (e.g. a monitor was
+        disconnected), pick the screen it most overlaps, then fall back to primary —
+        so the selector/popups never land on a screen that no longer exists.
+        """
+        # Fast path: the window's center sits directly on a screen.
+        screen = QApplication.screenAt(self.frameGeometry().center())
+        if screen is not None:
+            return screen.geometry()
+
+        # Otherwise choose the available screen with the largest overlap.
+        window_rect = self.frameGeometry()
+        best_screen, best_area = None, 0
+        for scr in QApplication.screens():
+            inter = scr.geometry().intersected(window_rect)
+            area = inter.width() * inter.height()
+            if area > best_area:
+                best_screen, best_area = scr, area
+
+        chosen = best_screen or QApplication.primaryScreen()
+        return chosen.geometry()
+
     def _keep_on_screen(self):
         """Adjust window position to keep it fully on screen"""
         screen = QApplication.primaryScreen().geometry()
@@ -2836,6 +2815,56 @@ class ScoreboardWindow(QWidget):
         # Only move if position changed
         if new_x != window_rect.x() or new_y != window_rect.y():
             self.move(new_x, new_y)
+
+    def _add_column_header_row(self, header_row, row_idx, max_cols, score_font, excluded_cols):
+        header_bold = self.config['style'].get('header_bold', {}).get('selected', True)
+        header_underline = self.config['style'].get('header_underline', {}).get('selected', True)
+        center_headers = self.config['style'].get('center_headers', {}).get('selected', False)
+
+        for j in range(max_cols):
+            if j >= len(header_row):
+                continue
+
+            display_col = 0
+            actual_col = -1
+            for col_idx in range(len(header_row)):
+                if col_idx in excluded_cols:
+                    continue
+                if display_col == j:
+                    actual_col = col_idx
+                    break
+                display_col += 1
+
+            if actual_col < 0:
+                continue
+
+            label = OutlinedLabel(header_row[actual_col])
+            score_scale = self.config['style'].get('score_scale', {}).get('selected', 100) / 100.0
+            font_weight = QFont.Weight.Bold if header_bold else QFont.Weight.Normal
+            label.setFont(QFont(score_font, int(20 * self.scaling_factor * score_scale), font_weight))
+            label.setStyleSheet(self.get_text_style(underline=header_underline))
+
+            if j == 0:
+                if center_headers:
+                    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                else:
+                    label.setAlignment(Qt.AlignmentFlag.AlignRight)
+                label.setFixedWidth(self.score_column_width)
+            elif j == 1:
+                if center_headers:
+                    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                else:
+                    label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            else:
+                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                metrics = QFontMetrics(label.font())
+                text_width = metrics.horizontalAdvance(header_row[actual_col])
+                column_width = int(text_width + 5)
+                self.extended_stats_widths[j] = column_width
+                label.setFixedWidth(column_width)
+
+            self.score_grid.addWidget(label, row_idx, j)
+            self.score_labels.append(label)
     
     def _add_player_row(self, row, row_idx, max_cols, score_font, text_bold, excluded_cols=None):
         """Helper to add a player row to the score grid"""
@@ -2971,18 +3000,20 @@ class ScoreboardWindow(QWidget):
                 outline_padding = int(outline_thickness * self.scaling_factor * 2) if outline_thickness > 0 else 0
                 column_spacing = self.config['style'].get('column_spacing', {}).get('selected', 5)
                 spacing_width = int(column_spacing * self.scaling_factor)
-                # Reserve space for the checkmark/question mark/buzz rank if applicable
+                # Reserve space for the checkmark/question mark/buzz rank/lock if applicable
                 check_width = 0
-                if player_name and (player_name in self.submitted_names or player_name in self.served_names or player_name in self.buzz_order or player_name == self.skip_granted_name):
+                if player_name and (player_name in self.submitted_names or player_name in self.served_names or player_name in self.buzz_order or player_name == self.skip_granted_name or player_name in self.buzzer_locked_names):
                     check_font_size = int(14 * self.scaling_factor)
                     check_metrics = QFontMetrics(QFont(score_font, check_font_size, QFont.Weight.Bold))
-                    # Use widest likely label: buzz rank up to '99', skip icon, or checkmark
-                    if player_name == self.skip_granted_name:
+                    # Use widest likely label: buzz rank up to '99', skip icon, lock, or checkmark
+                    if player_name in self.buzzer_locked_names:
+                        sample = "99"
+                    elif player_name == self.skip_granted_name:
                         sample = ">>?"
                     elif player_name in self.buzz_order:
-                        sample = str(self.buzz_order.get(player_name, "✓"))
+                        sample = str(self.buzz_order.get(player_name, "\u2713"))
                     else:
-                        sample = "✓"
+                        sample = "\u2713"
                     check_width = check_metrics.horizontalAdvance(sample) + int(8 * self.scaling_factor)
                 # Use actual score column width if available
                 actual_score_width = getattr(self, 'score_column_width', score_col_width)
@@ -3130,35 +3161,45 @@ class ScoreboardWindow(QWidget):
         
         # If highlighted row, add the container widget to the grid spanning all columns
         if not is_header:
-            # Floating checkmark/question mark/skip for web-submitted/served/skip-granted players
+            # Floating checkmark/question mark/buzz rank/lock for web player status
             has_icon = (
                 player_name and (
                     player_name in self.submitted_names
                     or player_name in self.served_names
                     or player_name in self.buzz_order
                     or player_name == self.skip_granted_name
+                    or player_name in self.buzzer_locked_names
                 )
             )
             if has_icon:
-                if player_name == self.skip_granted_name:
-                    symbol = "▶▶?"
+                is_buzzer_locked = player_name in self.buzzer_locked_names
+                if is_buzzer_locked:
+                    symbol = "\uE72E"
+                    alpha = 220
+                elif player_name == self.skip_granted_name:
+                    symbol = "\u25B6\u25B6?"
                     alpha = 220
                 elif player_name in self.buzz_order:
                     symbol = str(self.buzz_order[player_name])
                     alpha = 240
                 elif player_name in self.submitted_names:
-                    symbol = "✓"
+                    symbol = "\u2713"
                     alpha = 160
                 else:
                     symbol = "?"
                     alpha = 100
                 check = QLabel(symbol)
                 check_font_size = int(14 * self.scaling_factor)
-                check_font = QFont(score_font, check_font_size, QFont.Weight.Bold)
+                check_font_family = "Segoe MDL2 Assets" if is_buzzer_locked else score_font
+                check_font = QFont(check_font_family, check_font_size, QFont.Weight.Bold)
                 check.setFont(check_font)
-                check_fixed_width = QFontMetrics(check_font).horizontalAdvance(symbol) + int(8 * self.scaling_factor)
+                slot_font = QFont(score_font, check_font_size, QFont.Weight.Bold)
+                slot_width = QFontMetrics(slot_font).horizontalAdvance("99") + int(8 * self.scaling_factor)
+                symbol_width = QFontMetrics(check_font).horizontalAdvance(symbol) + int(4 * self.scaling_factor)
+                check_fixed_width = max(slot_width, symbol_width)
                 check.setFixedWidth(check_fixed_width)
                 check.setMaximumWidth(check_fixed_width)
+                check.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 text_color_rgb = color_name_to_rgb(self.config['style']['text_color']['selected'])
                 check.setStyleSheet(
                     f"color: rgba({text_color_rgb[0]}, {text_color_rgb[1]}, {text_color_rgb[2]}, {alpha});"
@@ -3238,6 +3279,8 @@ class ScoreboardWindow(QWidget):
         settings_act.setToolTip("Open the scoreboard appearance and behaviour settings.")
         cp_act = menu.addAction("🎮 Open Control Panel", self.show_player_manager)
         cp_act.setToolTip("Open the player management control panel.")
+        arch_act = menu.addAction("🗄  Archive Session", self._archive_from_menu)
+        arch_act.setToolTip("Archive current Data rows to Past Sessions and clear Data. Host comes from Settings > Archive Host.")
         menu.addSeparator()
 
         # Toggle actions — checked state reflects current status
@@ -3316,6 +3359,64 @@ class ScoreboardWindow(QWidget):
         # Restore topmost
         ctypes.windll.user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOSIZE | _SWP_NOMOVE)
         self.stay_on_top_timer.start()
+
+    def _archive_from_menu(self):
+        """Archive the current session from the right-click menu.
+
+        Mirrors the Control Panel's ARCHIVE button (PlayerManagerDialog._archive_session):
+        confirm, run archive_current_session on a worker thread, poll for completion.
+        """
+        host = str(self.config['style'].get('archive_host_name', {}).get('selected', '')).strip()
+        reply = QMessageBox.question(
+            self,
+            "Archive Session",
+            "Are you sure you want to archive the session, and clear the data?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        progress = QProgressDialog("Archiving session...", None, 0, 0, self)
+        progress.setWindowTitle("Archiving")
+        progress.setCancelButton(None)
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setFixedSize(progress.sizeHint())
+        progress.show()
+
+        state = {"done": False, "ok": False, "error": ""}
+
+        def _worker():
+            try:
+                state["ok"] = bool(self.archive_current_session(host))
+            except Exception as ex:
+                state["error"] = str(ex)
+                state["ok"] = False
+            finally:
+                state["done"] = True
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        def _poll_done():
+            if not state["done"]:
+                QTimer.singleShot(120, _poll_done)
+                return
+
+            try:
+                progress.close()
+            except Exception:
+                pass
+
+            if state["ok"]:
+                QMessageBox.information(self, "Archive Complete", "Session archived successfully.")
+            else:
+                msg = state["error"] or "Archive did not complete. Check console for details."
+                QMessageBox.warning(self, "Archive Failed", msg)
+
+        QTimer.singleShot(120, _poll_done)
 
     def _screenshot_fullscreen(self):
         """Capture the full primary screen and copy to clipboard."""
@@ -3907,6 +4008,17 @@ class ScoreboardWindow(QWidget):
         elif command == "clear_skip_grant":
             self.skip_granted_name = ''
             self.redraw_window()
+        elif command == "set_buzzer_lock":
+            if data:
+                self.buzzer_locked_names.add(data)
+                self.redraw_window()
+        elif command == "clear_buzzer_lock":
+            if data:
+                self.buzzer_locked_names.discard(data)
+                self.redraw_window()
+        elif command == "clear_buzzer_locks":
+            self.buzzer_locked_names.clear()
+            self.redraw_window()
         elif command == "transfer_player_name":
             if data and len(data) == 2:
                 self.transfer_player_name(data[0], data[1])
@@ -4369,6 +4481,9 @@ class ConfigDialog(QDialog):
         sec.row += 1
         self.combos['text_color'] = tc_combo
 
+    def _build_outline_section(self, sec, tt):
+        cfg = self.config['style']
+
         # Outline thickness
         ot_val = int(cfg.get('outline_thickness', {}).get('selected', 2))
         ot_lbl = QLabel(f"{ot_val}px")
@@ -4615,6 +4730,35 @@ class ConfigDialog(QDialog):
         cp_row.addWidget(cp_top_cb)
         cp_row.addStretch()
         sec.grid.addLayout(cp_row, sec.row, 0, 1, 2)
+        sec.row += 1
+
+        # Player sort order (mirrors the sort control in the Control Panel header)
+        sort_combo = QComboBox()
+        sort_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for mode, code, label in PlayerManagerDialog._SORT_MODES:
+            sort_combo.addItem(f"{code}  —  {label}", mode)
+        cur_sort = self.config['style'].get('player_sort', {}).get('selected', 'points')
+        sidx = sort_combo.findData(cur_sort)
+        if sidx >= 0:
+            sort_combo.setCurrentIndex(sidx)
+        sort_combo.setToolTip(tt.get('player_sort', ''))
+
+        def on_sort_change(_idx):
+            mode = sort_combo.currentData()
+            self.config['style'].setdefault('player_sort', {'selected': 'added'})['selected'] = mode
+            if self.parent_window:
+                self.parent_window.config['style'].setdefault('player_sort', {'selected': 'added'})['selected'] = mode
+                mgr = self.parent_window.active_player_manager
+                if mgr:
+                    try:
+                        mgr._update_sort_button()
+                        mgr._refresh_players()
+                    except (RuntimeError, AttributeError):
+                        pass
+        sort_combo.currentIndexChanged.connect(on_sort_change)
+        self.combos['player_sort'] = sort_combo
+        sec.grid.addWidget(QLabel("Sort Players:"), sec.row, 0)
+        sec.grid.addWidget(sort_combo, sec.row, 1)
         sec.row += 1
 
         # Delta buttons — comma-separated list of values
@@ -4926,21 +5070,18 @@ class ConfigDialog(QDialog):
             "score_popup_margins":     "Define the screen area for score popups as [[X_min, X_max], [Y_min, Y_max]] in percentages.<br>Example: [[15,85],[15,85]] means popups appear in the center 70% of screen.<br>Click 'SET AREA' to draw the area visually.",
             "delta_buttons":           "Comma-separated score adjustment values for the player manager buttons (e.g. -1,+1,+2,+3).",
             "control_panel_on_top":    "Keep the Scoreboard Control Panel above other windows.",
+            "player_sort":             "Order players in the Control Panel:<br>Added (sheet order), Points (high to low), or A–Z.",
             "archive_host_name":       "Default host name used by the ARCHIVE button in the Scoreboard Control Panel.",
         }
         self.setWindowTitle(f"Scoreboard Settings v{VERSION}")
         self.setModal(False)
 
-        # Single flat grid — same compact layout as before
-        grid = QGridLayout()
-
-        # Simple namespace to let section builders write into the flat grid
+        # Simple namespace to let section builders write into a grid
         class _Sec:
             pass
 
-        row = 0
-
-        # Spreadsheet
+        # ── Spreadsheet (always visible, above the tabs) ───────────────────
+        top_grid = QGridLayout()
         sheet_combo = QComboBox()
         sheet_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         for opt in self.config.get("spreadsheet", {}).get("options", []):
@@ -4968,91 +5109,37 @@ class ConfigDialog(QDialog):
         sheet_combo.currentTextChanged.connect(lambda _: _update_edit_btn())
         _update_edit_btn()
         self.combos["spreadsheet"] = sheet_combo
-        grid.addWidget(QLabel("Spreadsheet:"), row, 0)
-        grid.addLayout(self._hbox(sheet_combo, add_sheet_btn, rm_sheet_btn, edit_sheet_btn), row, 1)
-        row += 1
+        top_grid.addWidget(QLabel("Spreadsheet:"), 0, 0)
+        top_grid.addLayout(self._hbox(sheet_combo, add_sheet_btn, rm_sheet_btn, edit_sheet_btn), 0, 1)
 
-        # All non-popup settings flat in the same grid
-        sec = _Sec()
-        sec.grid = grid
-        sec.row = row
-        self._build_window_section(sec, tooltips)
-        self._build_display_section(sec, tooltips)
-        self._build_colors_section(sec, tooltips)
-        self._build_rules_section(sec, tooltips)
-        self._build_scores_section(sec, tooltips)
-        self._build_highlights_section(sec, tooltips)
-        row = sec.row
-        self._sync_label_tooltips(grid)
+        # ── Tabs — one page per group of settings ──────────────────────────
+        def _make_tab(builders):
+            tab = QWidget()
+            v = QVBoxLayout(tab)
+            v.setContentsMargins(10, 10, 10, 10)
+            g = QGridLayout()
+            g.setColumnMinimumWidth(0, 110)
+            sec = _Sec(); sec.grid = g; sec.row = 0
+            for build in builders:
+                build(sec, tooltips)
+            self._sync_label_tooltips(g)
+            v.addLayout(g)
+            v.addStretch(1)  # keep rows top-aligned; don't stretch to fill
+            return tab
+
+        tabs = QTabWidget()
+        tabs.addTab(_make_tab([self._build_window_section,
+                               self._build_colors_section]), "Window")
+        tabs.addTab(_make_tab([self._build_rules_section,
+                               self._build_scores_section,
+                               self._build_outline_section,
+                               self._build_highlights_section]), "Rules && Scores")
+        tabs.addTab(_make_tab([self._build_popups_section]), "Popups")
+        tabs.addTab(_make_tab([self._build_control_panel_section]), "Control Panel")
 
         layout = QVBoxLayout()
-        layout.addLayout(grid)
-
-        # Score Popups — toggle lives in the VBox (not the grid) so hiding body actually shrinks window
-        popup_toggle = QPushButton("▶  SCORE POPUPS")
-        popup_toggle.setCheckable(True)
-        popup_toggle.setChecked(False)
-        popup_toggle.setStyleSheet(
-            "QPushButton{text-align:left;padding:4px 8px;font-weight:bold;"
-            "background-color:palette(button);border:1px solid palette(mid);"
-            "border-radius:3px;margin-top:6px}"
-            "QPushButton:hover{background-color:palette(light)}"
-        )
-        layout.addWidget(popup_toggle)
-
-        popup_body = QWidget()
-        popup_body.setVisible(False)
-        popup_grid = QGridLayout(popup_body)
-        popup_grid.setContentsMargins(0, 4, 0, 0)
-        popup_grid.setHorizontalSpacing(grid.horizontalSpacing())
-        popup_grid.setVerticalSpacing(grid.verticalSpacing())
-
-        popup_sec = _Sec()
-        popup_sec.grid = popup_grid
-        popup_sec.row = 0
-        self._build_popups_section(popup_sec, tooltips)
-        self._sync_label_tooltips(popup_grid)
-
-        layout.addWidget(popup_body)
-
-        def _toggle_popups(checked):
-            popup_body.setVisible(checked)
-            popup_toggle.setText(("▼  " if checked else "▶  ") + "SCORE POPUPS")
-            self.adjustSize()
-        popup_toggle.clicked.connect(_toggle_popups)
-
-        # Scoreboard Control Panel — collapsible, collapsed by default
-        cp_toggle = QPushButton("▶  SCOREBOARD CONTROL PANEL")
-        cp_toggle.setCheckable(True)
-        cp_toggle.setChecked(False)
-        cp_toggle.setStyleSheet(
-            "QPushButton{text-align:left;padding:4px 8px;font-weight:bold;"
-            "background-color:palette(button);border:1px solid palette(mid);"
-            "border-radius:3px;margin-top:4px}"
-            "QPushButton:hover{background-color:palette(light)}"
-        )
-        layout.addWidget(cp_toggle)
-
-        cp_body = QWidget()
-        cp_body.setVisible(False)
-        cp_grid = QGridLayout(cp_body)
-        cp_grid.setContentsMargins(0, 4, 0, 0)
-        cp_grid.setHorizontalSpacing(grid.horizontalSpacing())
-        cp_grid.setVerticalSpacing(grid.verticalSpacing())
-
-        cp_sec = _Sec()
-        cp_sec.grid = cp_grid
-        cp_sec.row = 0
-        self._build_control_panel_section(cp_sec, tooltips)
-        self._sync_label_tooltips(cp_grid)
-
-        layout.addWidget(cp_body)
-
-        def _toggle_cp(checked):
-            cp_body.setVisible(checked)
-            cp_toggle.setText(("▼  " if checked else "▶  ") + "SCOREBOARD CONTROL PANEL")
-            self.adjustSize()
-        cp_toggle.clicked.connect(_toggle_cp)
+        layout.addLayout(top_grid)
+        layout.addWidget(tabs)
 
         # Action buttons
         btn_row = QHBoxLayout()
@@ -5130,6 +5217,9 @@ class ConfigDialog(QDialog):
                     combo.setText(f"{float(default_val) / 1000:.1f}")
                 except Exception:
                     combo.setText("20.0")
+            elif key == "player_sort" and hasattr(combo, 'findData'):
+                idx = combo.findData(default_val)
+                combo.setCurrentIndex(idx if idx >= 0 else 0)
             elif hasattr(combo, 'setChecked'):
                 combo.setChecked(bool(default_val))
             elif hasattr(combo, 'setValue') and not hasattr(combo, 'currentText'):
@@ -5224,7 +5314,11 @@ class ConfigDialog(QDialog):
     def set_popup_area(self, margin_widget):
         """Open area selector to visually set the popup area."""
         try:
-            self.area_selector = AreaSelectorWidget(self, margin_widget)
+            # Show the selector on whatever screen the scoreboard currently lives on,
+            # so the drawn area maps to the same screen the popups will appear on.
+            screen_geom = self.parent_window.current_screen_geometry() if self.parent_window else QApplication.primaryScreen().geometry()
+            self.area_selector = AreaSelectorWidget(self, margin_widget, screen_geom)
+            self.area_selector.setGeometry(screen_geom)
             self.area_selector.show()
             self.area_selector.showFullScreen()
         except Exception as e:
@@ -5325,6 +5419,21 @@ class ConfigDialog(QDialog):
                             mgr._auto_btn.blockSignals(False)
                     except Exception:
                         pass
+                continue
+            if key == "player_sort":
+                val = combo.currentData() if hasattr(combo, 'currentData') else 'added'
+                if val not in ('added', 'points', 'az'):
+                    val = 'added'
+                self.config['style'][key]['selected'] = val
+                if self.parent_window:
+                    self.parent_window.config['style'].setdefault('player_sort', {'selected': 'added'})['selected'] = val
+                    mgr = self.parent_window.active_player_manager
+                    if mgr:
+                        try:
+                            mgr._update_sort_button()
+                            mgr._refresh_players()
+                        except (RuntimeError, AttributeError):
+                            pass
                 continue
             if key == "cp_show_toolbar":
                 val = bool(combo.isChecked()) if hasattr(combo, 'isChecked') else True
@@ -6353,6 +6462,59 @@ class PlayerManagerDialog(QDialog):
         """Scale a font point size."""
         return max(6, int(base_pt * self._scale))
 
+    def _make_sort_button(self):
+        """Small header button showing the active sort code; opens a mode menu."""
+        btn = QPushButton()
+        btn.setFont(QFont("Segoe UI", self._sf(7), QFont.Weight.Bold))
+        btn.setFixedHeight(self._s(16))
+        btn.setFixedWidth(self._s(26))
+        btn.setAutoDefault(False)
+        btn.setDefault(False)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(
+            "QPushButton{padding:0;color:#888;border:1px solid #444;border-radius:3px;"
+            "background:#252525;letter-spacing:1px;}"
+            "QPushButton:hover{color:#fff;border-color:#666;}"
+            "QPushButton::menu-indicator{width:0;}"
+        )
+        menu = QMenu(btn)
+        self._sort_actions = {}
+        for mode, code, label in self._SORT_MODES:
+            act = menu.addAction(f"{code}   {label}")
+            act.setCheckable(True)
+            act.triggered.connect(lambda _=False, m=mode: self._set_player_sort(m))
+            self._sort_actions[mode] = act
+
+        def _sync_checks():
+            cur = self._player_sort_mode()
+            for m, a in self._sort_actions.items():
+                a.setChecked(m == cur)
+        menu.aboutToShow.connect(_sync_checks)
+
+        btn.setMenu(menu)
+        self._sort_btn = btn
+        self._update_sort_button()
+        return btn
+
+    def _update_sort_button(self):
+        """Refresh the header button's code + tooltip from the saved mode."""
+        btn = getattr(self, '_sort_btn', None)
+        if btn is None:
+            return
+        mode = self._player_sort_mode()
+        code, label = next(((c, l) for m, c, l in self._SORT_MODES if m == mode), ("AD", "Added order"))
+        btn.setText(code)
+        btn.setToolTip(f"Sort players — currently {label}. Click to change.")
+
+    def _set_player_sort(self, mode):
+        """Persist a new sort mode and re-order the visible player list."""
+        if mode not in {m for m, _, _ in self._SORT_MODES}:
+            return
+        self.sb.config.setdefault('style', {}).setdefault('player_sort', {'selected': 'added'})['selected'] = mode
+        self.sb.save_config()
+        self._update_sort_button()
+        self._refresh_players()
+
     def _init_ui(self):
         # Swap out old content widget so everything rebuilds at new scale
         if self._content_widget is not None:
@@ -6515,19 +6677,22 @@ class PlayerManagerDialog(QDialog):
         col_hdr = QHBoxLayout()
         col_hdr.setContentsMargins(self._s(4), 0, self._s(4), 0)
         col_hdr.setSpacing(self._s(4))
-        for txt, stretch, align, fixed_w in [
-            ("ADJUST",  0, Qt.AlignmentFlag.AlignLeft,   adjust_hdr_w),
-            ("SCORE",   0, Qt.AlignmentFlag.AlignRight,  self._s(self._base_score_w)),
-            ("PLAYER",  1, Qt.AlignmentFlag.AlignLeft,   None),
-            ("",        0, Qt.AlignmentFlag.AlignCenter, self._s(22)),
-        ]:
+
+        def _hdr_label(txt, align, fixed_w):
             lbl = QLabel(txt)
             lbl.setFont(QFont("Segoe UI", self._sf(7)))
             lbl.setStyleSheet("color: #555; background: transparent;")
             lbl.setAlignment(align)
             if fixed_w is not None:
                 lbl.setFixedWidth(fixed_w)
-            col_hdr.addWidget(lbl, stretch)
+            return lbl
+
+        col_hdr.addWidget(_hdr_label("ADJUST", Qt.AlignmentFlag.AlignLeft, adjust_hdr_w))
+        col_hdr.addWidget(_hdr_label("SCORE", Qt.AlignmentFlag.AlignRight, self._s(self._base_score_w)))
+        col_hdr.addWidget(_hdr_label("PLAYER", Qt.AlignmentFlag.AlignLeft, None))
+        col_hdr.addWidget(self._make_sort_button())
+        col_hdr.addStretch(1)
+        col_hdr.addWidget(_hdr_label("", Qt.AlignmentFlag.AlignCenter, self._s(22)))
         root.addLayout(col_hdr)
 
         # Scroll area – player rows
@@ -6636,6 +6801,29 @@ class PlayerManagerDialog(QDialog):
     # Player list rebuild
     # ------------------------------------------------------------------
 
+    # Sort modes: short code shown on the header button -> full menu label
+    _SORT_MODES = [
+        ("added",  "AD", "Added order"),
+        ("points", "PT", "Points (high → low)"),
+        ("az",     "AZ", "A → Z"),
+    ]
+
+    def _player_sort_mode(self):
+        mode = self.sb.config['style'].get('player_sort', {}).get('selected', 'points')
+        return mode if mode in {m for m, _, _ in self._SORT_MODES} else 'added'
+
+    def _sort_players(self, players):
+        """Order the (name, score) list per the saved player_sort mode.
+
+        'added' preserves the incoming sheet/insertion order.
+        """
+        mode = self._player_sort_mode()
+        if mode == 'points':
+            return sorted(players, key=lambda ns: (-ns[1], ns[0].lower()))
+        if mode == 'az':
+            return sorted(players, key=lambda ns: ns[0].lower())
+        return players
+
     def _refresh_players(self):
         """Compare live data with current rows, update scores; rebuild if players changed."""
         players = self._get_current_players()
@@ -6654,6 +6842,7 @@ class PlayerManagerDialog(QDialog):
             if name not in present:
                 filtered.append((name, 0.0))
 
+        filtered = self._sort_players(filtered)
         live_names = [name for name, _ in filtered]
 
         # If roster matches, just update score labels in place
@@ -7496,12 +7685,15 @@ class PlayerManagerDialog(QDialog):
 # ========== AREA SELECTOR WIDGET ==========
 class AreaSelectorWidget(QWidget):
     """Full-screen transparent widget for selecting popup area by drawing a rectangle"""
-    def __init__(self, config_dialog, margin_widget):
+    def __init__(self, config_dialog, margin_widget, screen_geom=None):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.config_dialog = config_dialog
         self.margin_widget = margin_widget
+        # Screen this selector covers; percentages are computed relative to it so the
+        # drawn area maps to the same screen the scoreboard (and its popups) is on.
+        self.screen_geom = screen_geom if screen_geom is not None else QApplication.primaryScreen().geometry()
         
         self.start_pos = None
         self.end_pos = None
@@ -7532,9 +7724,9 @@ class AreaSelectorWidget(QWidget):
             try:
                 # Hide immediately to stop painting
                 self.hide()
-                
-                # Calculate percentages
-                screen = QApplication.primaryScreen().geometry()
+
+                # Calculate percentages relative to the screen this selector covers
+                screen = self.screen_geom
                 screen_width = screen.width()
                 screen_height = screen.height()
                 
@@ -7600,7 +7792,7 @@ class AreaSelectorWidget(QWidget):
             painter.drawRect(x1, y1, x2 - x1, y2 - y1)
             
             # Draw dimension text
-            screen = QApplication.primaryScreen().geometry()
+            screen = self.screen_geom
             x1_percent = int((x1 / screen.width()) * 100)
             x2_percent = int((x2 / screen.width()) * 100)
             y1_percent = int((y1 / screen.height()) * 100)
@@ -7814,9 +8006,16 @@ class ScorePopup(QWidget):
         self.adjustSize()
         popup_width = self.width()
         popup_height = self.height()
-        screen = QApplication.primaryScreen().geometry()
+        # Position relative to the screen the scoreboard is on, so popups follow it
+        # onto secondary monitors instead of always appearing on the main screen.
+        if parent_window is not None:
+            screen = parent_window.current_screen_geometry()
+        else:
+            screen = QApplication.primaryScreen().geometry()
         screen_width = screen.width()
         screen_height = screen.height()
+        screen_x = screen.x()
+        screen_y = screen.y()
 
         # Movement parameters - move up for positive delta, down for negative
         # Movement distance can be configured (base pixels before size multiplier)
@@ -7827,8 +8026,6 @@ class ScorePopup(QWidget):
             raw_distance_num = float(raw_distance)
         except Exception:
             raw_distance_num = 10.0
-        screen = QApplication.primaryScreen().geometry()
-        screen_height = screen.height()
         if raw_distance_num > 100:
             # legacy pixels -> use as pixels scaled
             distance_pixels = int(scl(int(raw_distance_num)) * size_mult)
@@ -7851,7 +8048,7 @@ class ScorePopup(QWidget):
         self.total_movement = distance_pixels
 
         # Find non-overlapping position, accounting for movement range
-        x, y = self.find_non_overlapping_position(popup_width, popup_height, screen_width, screen_height, self.total_movement, delta_num > 0)
+        x, y = self.find_non_overlapping_position(popup_width, popup_height, screen_width, screen_height, self.total_movement, delta_num > 0, screen_x, screen_y)
 
         if delta_num > 0:
             # Positive: move up, so start lower
@@ -7915,20 +8112,24 @@ class ScorePopup(QWidget):
 
         return default_bg, default_text
     
-    def find_non_overlapping_position(self, popup_width, popup_height, screen_width, screen_height, total_movement, moves_up):
-        """Find a position in center area of screen that keeps the entire popup path within margins"""
+    def find_non_overlapping_position(self, popup_width, popup_height, screen_width, screen_height, total_movement, moves_up, screen_x=0, screen_y=0):
+        """Find a position in center area of screen that keeps the entire popup path within margins.
+
+        screen_x/screen_y are the target screen's top-left offset in global coordinates,
+        so the returned position lands on the scoreboard's screen rather than the primary one.
+        """
         # Get margins from config if available, otherwise use center 70% of screen
         if self.parent_window and hasattr(self.parent_window, "config") and "style" in self.parent_window.config and "score_popup_margins" in self.parent_window.config["style"]:
             margins = self.parent_window.config["style"]["score_popup_margins"]["selected"]
-            center_x_start = int(screen_width * (margins[0][0] / 100))
-            center_x_end = int(screen_width * (margins[0][1] / 100)) - popup_width
-            center_y_start = int(screen_height * (margins[1][0] / 100))
-            center_y_end = int(screen_height * (margins[1][1] / 100)) - popup_height
+            center_x_start = screen_x + int(screen_width * (margins[0][0] / 100))
+            center_x_end = screen_x + int(screen_width * (margins[0][1] / 100)) - popup_width
+            center_y_start = screen_y + int(screen_height * (margins[1][0] / 100))
+            center_y_end = screen_y + int(screen_height * (margins[1][1] / 100)) - popup_height
         else:
-            center_x_start = int(screen_width * 0.15)
-            center_x_end = int(screen_width * 0.85) - popup_width
-            center_y_start = int(screen_height * 0.15)
-            center_y_end = int(screen_height * 0.85) - popup_height
+            center_x_start = screen_x + int(screen_width * 0.15)
+            center_x_end = screen_x + int(screen_width * 0.85) - popup_width
+            center_y_start = screen_y + int(screen_height * 0.15)
+            center_y_end = screen_y + int(screen_height * 0.85) - popup_height
         
         # Account for movement: the popup will move total_movement pixels
         # If moving up (positive delta), start position is y + total_movement, ends at y
@@ -8194,6 +8395,16 @@ def listen_for_commands(window):
                     window.command_signal.execute.emit("set_skip_grant", player_name)
             elif data == "[SKIP_GRANT_CLEAR]":
                 window.command_signal.execute.emit("clear_skip_grant", None)
+            elif "[BUZZER_LOCK]" in data:
+                player_name = data.replace("[BUZZER_LOCK]", "").strip()
+                if player_name:
+                    window.command_signal.execute.emit("set_buzzer_lock", player_name)
+            elif "[BUZZER_UNLOCK]" in data:
+                player_name = data.replace("[BUZZER_UNLOCK]", "").strip()
+                if player_name:
+                    window.command_signal.execute.emit("clear_buzzer_lock", player_name)
+            elif data == "[BUZZER_LOCK_CLEAR]":
+                window.command_signal.execute.emit("clear_buzzer_locks", None)
             elif data == "check_update":
                 window.command_signal.execute.emit("check_update", None)
             elif data == "quit":
