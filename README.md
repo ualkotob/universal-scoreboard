@@ -99,8 +99,17 @@ Send plain-text commands to `localhost:5555` to control the scoreboard from othe
 | `[PLAYER_REMOVE][NAME]<name>` | Remove a player |
 | `[PLAYER_RENAME][OLD]<name>[NEW]<name>` | Rename a player |
 | `[PLAYER_SET_TEAM][NAME]<name>[TEAM]<team>` | Assign player to a team |
+| `[PLAYER_BADGE]{"player":"<name>","key":"<status>","text":"<badge>","priority":50,"crossed_out":false}` | Set or replace a short keyed player badge |
+| `[PLAYER_BADGE_CLEAR]{"player":"<name>","key":"<status>"}` | Clear a keyed badge; omit `player` to clear that key globally |
 | `[ARCHIVE][HOST]<name>` | Archive current session |
 | `[CLEAR_ALL]` | Reset all scores to 0 |
+
+Badge text is limited to eight characters and priority is clamped from 0 to
+100. When a player has multiple custom badges, the highest-priority badge is
+shown. Omitting `key` from `PLAYER_BADGE_CLEAR` clears all custom badges for
+that player; sending an empty JSON object clears every custom badge. Set
+`crossed_out` to `true` to draw a diagonal strike without relying on a font's
+support for combining Unicode characters.
 
 The port can be changed by modifying `COMMAND_PORT` at the top of `scoreboard.py`.
 

@@ -3,7 +3,7 @@ Universal Scoreboard
 Created by Ramun Flame
 """
 
-VERSION = "16.0"
+VERSION = "16.1"
 
 _GITHUB_REPO   = "ualkotob/universal-scoreboard"
 _API_URL       = f"https://api.github.com/repos/{_GITHUB_REPO}/releases/latest"
@@ -205,6 +205,39 @@ class OutlinedLabel(QLabel):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(text_color))
         painter.drawPath(path)
+
+
+class StatusBadgeLabel(QLabel):
+    """Short status label with an optional, reliably drawn diagonal strike."""
+    def __init__(self, text="", crossed_out=False, parent=None):
+        super().__init__(text, parent)
+        self.crossed_out = bool(crossed_out)
+        self.strike_color = QColor(255, 255, 255, 220)
+
+    def set_strike_color(self, color):
+        self.strike_color = color
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.crossed_out or not self.text():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen_width = max(2, round(self.height() * 0.09))
+        painter.setPen(QPen(
+            self.strike_color,
+            pen_width,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        ))
+        text_width = QFontMetrics(self.font()).horizontalAdvance(self.text())
+        half_width = min(text_width * 0.58, self.width() * 0.46)
+        center_x = self.width() / 2
+        painter.drawLine(
+            QPoint(round(center_x - half_width), round(self.height() * 0.80)),
+            QPoint(round(center_x + half_width), round(self.height() * 0.20)),
+        )
 
 
 class OutlinedTextEdit(QTextEdit):
@@ -1437,6 +1470,7 @@ class ScoreboardWindow(QWidget):
         self.buzz_order: dict = {}             # Player name -> buzz rank (1-based) for buzzer rounds
         self.served_names: set = set()      # Player names who were served the current question (show ?)
         self.skip_granted_name: str = ''    # Player name currently granted a skip (show >>?)
+        self.player_badges: dict = {}       # name -> key -> {text, priority}
         self.buzzer_locked_names: set = set()  # Player names whose web buzzers are disabled
         self._emoji_popups: list = []       # Active floating emoji animations
         self._emoji_pending = deque()       # Pending emoji events waiting to spawn
@@ -2892,6 +2926,16 @@ class ScoreboardWindow(QWidget):
         # Set background color on the container
         use_player_colors = self.config['style']['highlight_player_colors']['selected']
         player_name = row[1] if len(row) > 1 else ""
+        badges = self.player_badges.get(player_name, {})
+        custom_badge_data = {}
+        if badges:
+            custom_badge_data = max(
+                badges.values(), key=lambda badge: badge.get("priority", 50)
+            )
+        custom_badge = custom_badge_data.get("text", "")
+        custom_badge_crossed_out = bool(
+            custom_badge_data.get("crossed_out", False)
+        )
         
         transparency = adjust_transparency(self.config['style']['default_transparency']['selected'])    
 
@@ -3002,7 +3046,7 @@ class ScoreboardWindow(QWidget):
                 spacing_width = int(column_spacing * self.scaling_factor)
                 # Reserve space for the checkmark/question mark/buzz rank/lock if applicable
                 check_width = 0
-                if player_name and (player_name in self.submitted_names or player_name in self.served_names or player_name in self.buzz_order or player_name == self.skip_granted_name or player_name in self.buzzer_locked_names):
+                if player_name and (player_name in self.submitted_names or player_name in self.served_names or player_name in self.buzz_order or player_name == self.skip_granted_name or player_name in self.buzzer_locked_names or custom_badge):
                     check_font_size = int(14 * self.scaling_factor)
                     check_metrics = QFontMetrics(QFont(score_font, check_font_size, QFont.Weight.Bold))
                     # Use widest likely label: buzz rank up to '99', skip icon, lock, or checkmark
@@ -3010,6 +3054,8 @@ class ScoreboardWindow(QWidget):
                         sample = "99"
                     elif player_name == self.skip_granted_name:
                         sample = ">>?"
+                    elif custom_badge:
+                        sample = custom_badge
                     elif player_name in self.buzz_order:
                         sample = str(self.buzz_order.get(player_name, "\u2713"))
                     else:
@@ -3169,6 +3215,7 @@ class ScoreboardWindow(QWidget):
                     or player_name in self.buzz_order
                     or player_name == self.skip_granted_name
                     or player_name in self.buzzer_locked_names
+                    or custom_badge
                 )
             )
             if has_icon:
@@ -3179,6 +3226,9 @@ class ScoreboardWindow(QWidget):
                 elif player_name == self.skip_granted_name:
                     symbol = "\u25B6\u25B6?"
                     alpha = 220
+                elif custom_badge:
+                    symbol = custom_badge
+                    alpha = 220
                 elif player_name in self.buzz_order:
                     symbol = str(self.buzz_order[player_name])
                     alpha = 240
@@ -3188,7 +3238,10 @@ class ScoreboardWindow(QWidget):
                 else:
                     symbol = "?"
                     alpha = 100
-                check = QLabel(symbol)
+                check = (
+                    StatusBadgeLabel(symbol, crossed_out=custom_badge_crossed_out)
+                    if custom_badge else QLabel(symbol)
+                )
                 check_font_size = int(14 * self.scaling_factor)
                 check_font_family = "Segoe MDL2 Assets" if is_buzzer_locked else score_font
                 check_font = QFont(check_font_family, check_font_size, QFont.Weight.Bold)
@@ -3201,6 +3254,8 @@ class ScoreboardWindow(QWidget):
                 check.setMaximumWidth(check_fixed_width)
                 check.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 text_color_rgb = color_name_to_rgb(self.config['style']['text_color']['selected'])
+                if isinstance(check, StatusBadgeLabel):
+                    check.set_strike_color(QColor(*text_color_rgb, alpha))
                 check.setStyleSheet(
                     f"color: rgba({text_color_rgb[0]}, {text_color_rgb[1]}, {text_color_rgb[2]}, {alpha});"
                     "background: transparent;"
@@ -3742,6 +3797,8 @@ class ScoreboardWindow(QWidget):
             self.changed_players.add(new_name)
         if old_name in self.player_colors:
             self.player_colors[new_name] = self.player_colors.pop(old_name)
+        if old_name in self.player_badges:
+            self.player_badges[new_name] = self.player_badges.pop(old_name)
 
     def show_player_manager(self):
         """Open the Player Manager window (non-modal)"""
@@ -4007,6 +4064,33 @@ class ScoreboardWindow(QWidget):
             self.redraw_window()
         elif command == "clear_skip_grant":
             self.skip_granted_name = ''
+            self.redraw_window()
+        elif command == "set_player_badge":
+            if data and len(data) == 5:
+                player_name, key, text, priority, crossed_out = data
+                if player_name and key and text:
+                    self.player_badges.setdefault(player_name, {})[key] = {
+                        "text": str(text)[:8],
+                        "priority": priority,
+                        "crossed_out": bool(crossed_out),
+                    }
+                    self.redraw_window()
+        elif command == "clear_player_badge":
+            player_name, key = data if data and len(data) == 2 else ('', '')
+            if player_name and key:
+                badges = self.player_badges.get(player_name, {})
+                badges.pop(key, None)
+                if not badges:
+                    self.player_badges.pop(player_name, None)
+            elif player_name:
+                self.player_badges.pop(player_name, None)
+            elif key:
+                for name in list(self.player_badges):
+                    self.player_badges[name].pop(key, None)
+                    if not self.player_badges[name]:
+                        del self.player_badges[name]
+            else:
+                self.player_badges.clear()
             self.redraw_window()
         elif command == "set_buzzer_lock":
             if data:
@@ -8389,6 +8473,31 @@ def listen_for_commands(window):
                 window.command_signal.execute.emit("clear_submitted", None)
             elif data == "[CLEAR_SERVED]":
                 window.command_signal.execute.emit("clear_served", None)
+            elif data.startswith("[PLAYER_BADGE]"):
+                try:
+                    payload = json.loads(data[len("[PLAYER_BADGE]"):])
+                    player_name = str(payload.get("player", "")).strip()
+                    key = str(payload.get("key", "")).strip()
+                    text = str(payload.get("text", "")).strip()[:8]
+                    priority = min(100, max(0, int(payload.get("priority", 50))))
+                    crossed_out = bool(payload.get("crossed_out", False))
+                    if player_name and key and text:
+                        window.command_signal.execute.emit(
+                            "set_player_badge",
+                            (player_name, key, text, priority, crossed_out),
+                        )
+                except Exception as parse_err:
+                    print(f"PLAYER_BADGE parse error: {parse_err}")
+            elif data.startswith("[PLAYER_BADGE_CLEAR]"):
+                try:
+                    payload = json.loads(data[len("[PLAYER_BADGE_CLEAR]"):])
+                    player_name = str(payload.get("player", "")).strip()
+                    key = str(payload.get("key", "")).strip()
+                    window.command_signal.execute.emit(
+                        "clear_player_badge", (player_name, key)
+                    )
+                except Exception as parse_err:
+                    print(f"PLAYER_BADGE_CLEAR parse error: {parse_err}")
             elif "[SKIP_GRANT]" in data:
                 player_name = data.replace("[SKIP_GRANT]", "").strip()
                 if player_name:

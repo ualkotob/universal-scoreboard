@@ -1,1 +1,3 @@
 /scoreboard_data
+__pycache__/
+*.pyc
