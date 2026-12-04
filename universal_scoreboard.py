@@ -3,7 +3,7 @@ Universal Scoreboard
 Created by Ramun Flame
 """
 
-VERSION = "16.1"
+VERSION = "16.2"
 
 _GITHUB_REPO   = "ualkotob/universal-scoreboard"
 _API_URL       = f"https://api.github.com/repos/{_GITHUB_REPO}/releases/latest"
@@ -45,9 +45,10 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QVBoxLayout,
                              QGraphicsOpacityEffect, QTableWidget, QTableWidgetItem,
                              QProgressDialog, QTreeWidget, QTreeWidgetItem,
                              QHeaderView, QMenu, QTabWidget,
-                             QCompleter, QColorDialog)
+                             QCompleter, QColorDialog, QToolButton)
 from PyQt6.QtCore import Qt, QPoint, QTimer, pyqtSignal, QObject, QThread, QStringListModel, QModelIndex
 from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QPen, QFontMetrics, QFontDatabase, QPainterPath, QBrush, QClipboard, QIcon, QPixmap
+from PyQt6.QtGui import QTextLayout, QTextOption
 
 os.chdir(os.path.dirname(os.path.abspath(sys.argv[0])))
 
@@ -158,28 +159,28 @@ class OutlinedLabel(QLabel):
         
         # Calculate text position based on alignment
         alignment = self.alignment()
-        text_width = metrics.horizontalAdvance(text)
-        text_height = metrics.height()
+        lines = text.split('\n')
+        line_spacing = metrics.lineSpacing()
+        extra_height = (len(lines) - 1) * line_spacing
         ascent = metrics.ascent()
-        
-        # Calculate x position
-        if alignment & Qt.AlignmentFlag.AlignRight:
-            x = adjusted_rect.right() - text_width
-        elif alignment & Qt.AlignmentFlag.AlignHCenter:
-            x = rect.center().x() - text_width / 2
-        else:  # AlignLeft
-            x = adjusted_rect.left()
-        
-        # Calculate y position (baseline)
+
+        # Calculate the first baseline for the full block.
         if alignment & Qt.AlignmentFlag.AlignBottom:
-            y = adjusted_rect.bottom() - metrics.descent()
+            y = adjusted_rect.bottom() - metrics.descent() - extra_height
         elif alignment & Qt.AlignmentFlag.AlignVCenter:
-            y = rect.center().y() + ascent / 2 - metrics.descent()
+            y = rect.center().y() + ascent / 2 - metrics.descent() - extra_height / 2
         else:  # AlignTop
             y = adjusted_rect.top() + ascent
-        
-        # Add text to path at correct position
-        path.addText(float(x), float(y), font, text)
+
+        for line in lines:
+            if alignment & Qt.AlignmentFlag.AlignRight:
+                x = adjusted_rect.right() - metrics.horizontalAdvance(line)
+            elif alignment & Qt.AlignmentFlag.AlignHCenter:
+                x = rect.center().x() - metrics.horizontalAdvance(line) / 2
+            else:  # AlignLeft
+                x = adjusted_rect.left()
+            path.addText(float(x), float(y), font, line)
+            y += line_spacing
         
         # Draw outline (stroke)
         pen = QPen(self.outline_color, scaled_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
@@ -377,6 +378,8 @@ default_config = {
         "score_popup_pt_text": {"selected": "PT"},
         "keep_on_screen": {"selected": True},
         "footer_notes_enabled": {"selected": False},
+        "team_headers_enabled": {"selected": True},
+        "no_team_enabled": {"selected": True},
         "team_totals_enabled": {"selected": True},
         "highlight_intensity": {"selected": 40},
         "highlight_time": {"selected": 20000},
@@ -519,6 +522,25 @@ def format_fraction(value, decimal_display=False):
         return str(int(num))
     except (ValueError, TypeError):
         return str(value)
+
+def _wrap_text_line(text, font, width):
+    """Wrap a line at word boundaries, splitting words that exceed the width."""
+    layout = QTextLayout(text, font)
+    options = QTextOption()
+    options.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(options)
+
+    # Qt reports offsets in UTF-16 code units, including for emoji.
+    encoded = text.encode('utf-16-le')
+    lines = []
+    layout.beginLayout()
+    while (line := layout.createLine()).isValid():
+        line.setLineWidth(width)
+        start = line.textStart() * 2
+        end = start + line.textLength() * 2
+        lines.append(encoded[start:end].decode('utf-16-le').rstrip())
+    layout.endLayout()
+    return '\n'.join(lines)
 
 def get_contrasting_text_color(bg_rgb, player_name, contrasting=True):
     """Generate a contrasting colorful text color based on player name and background"""
@@ -884,7 +906,9 @@ class LocalPastSessionsSheet:
 
 # ========== MAIN SCOREBOARD CLASS ==========
 class ScoreboardWindow(QWidget):
-    def log_score_change(self, player_name, old_score, new_score, delta):
+    _leaderboard_names_fetched = pyqtSignal(object, object)
+
+    def log_score_change(self, player_name, old_score, new_score, delta, team=""):
         """Log score changes to a file for the main program to read (like the tkinter version)"""
         try:
             log_entry = {
@@ -894,6 +918,9 @@ class ScoreboardWindow(QWidget):
                 "new_score": new_score,
                 "delta": delta
             }
+            team = str(team or "").strip()
+            if team:
+                log_entry["team"] = team
             with open(os.path.join(SCOREBOARD_DATA_DIR, "score_changes.json"), "a", encoding="utf-8") as f:
                 f.write(json.dumps(log_entry) + "\n")
         except Exception as e:
@@ -974,6 +1001,7 @@ class ScoreboardWindow(QWidget):
         if not self.data_sheet:
             print("remove_all_players_from_sheet: Data sheet not connected")
             return
+        history_path = self._offline_player_history_path()
         with self._sheet_lock:
             try:
                 rows = self._api_call_with_retry(self.data_sheet.get_all_values)
@@ -982,6 +1010,8 @@ class ScoreboardWindow(QWidget):
                     self._api_call_with_retry(self.data_sheet.batch_clear, [f'A{i}:Z{i}' for i in to_blank])
                     if hasattr(self.data_sheet, '_purge_empty_players'):
                         self.data_sheet._purge_empty_players()
+                    if history_path:
+                        self._remember_offline_player_names(history_path, [rows[i - 1][0].strip() for i in to_blank])
                 print(f"Data sheet: blanked {len(to_blank)} player(s)")
             except Exception as e:
                 self._notify_write_error(e, "remove_all_players_from_sheet")
@@ -1012,7 +1042,7 @@ class ScoreboardWindow(QWidget):
                 # The has_teams display flag flips off when no player has a
                 # team yet; gating the export on it blanked team data and
                 # forced consumers to re-read the spreadsheet themselves.
-                _hdr = [str(h or '').strip().upper() for h in (self.cached_data[0] or [])]
+                _hdr = [str(h or '').strip().upper() for h in (self.cached_data[1] or [])]
                 _team_idx = _hdr.index("TEAM") if "TEAM" in _hdr else (2 if self.has_teams else -1)
                 for row in self.cached_data[2:]:
                     if len(row) >= 2 and row[1]:
@@ -1024,6 +1054,16 @@ class ScoreboardWindow(QWidget):
                         players.append({"name": str(row[1]), "score": score, "team": team})
             delta_buttons = self.config['style'].get('delta_buttons', {}).get('selected', '-1,+1,+2,+3')
             payload = {"players": players, "delta_buttons": delta_buttons}
+            if self._player_names_revision is not None:
+                payload['player_names_revision'] = self._player_names_revision
+
+            if self._player_names_snapshot_pending:
+                self._player_names_snapshot_pending = False
+                names = list(dict.fromkeys(self._pm_cached_leaderboard_names + [p['name'] for p in players]))
+                self._pm_cached_leaderboard_names = names
+                if self.active_player_manager is not None:
+                    self.active_player_manager._name_completer_model.setStringList(names)
+
             path = os.path.join(SCOREBOARD_DATA_DIR, 'scoreboard_scores.json')
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(payload, f, ensure_ascii=False)
@@ -1223,6 +1263,7 @@ class ScoreboardWindow(QWidget):
             return False
 
         host_name = (host_name or "").strip() or "Unknown"
+        history_path = self._offline_player_history_path()
 
         with self._sheet_lock:
             try:
@@ -1324,34 +1365,68 @@ class ScoreboardWindow(QWidget):
             except Exception as e:
                 print(f"archive_current_session: could not clear score_changes.json: {e}")
 
-        # For offline mode: persist player names to the history file so future
-        # sessions can use them for autocomplete even after the data sheet is cleared.
-        archived_names = [player for player, _ in filtered]
-        sel = self.config.get("spreadsheet", {}).get("selected", {})
-        if sel.get("offline") and archived_names:
-            try:
-                json_path = sel.get("json_path", _LOCAL_JSON_PATH)
-                hist_path = json_path.replace(".json", "_history.json")
-                existing = []
-                if os.path.exists(hist_path):
-                    with open(hist_path, "r", encoding="utf-8") as f:
-                        existing = json.load(f)
-                merged = list(dict.fromkeys(existing + archived_names))
-                with open(hist_path, "w", encoding="utf-8") as f:
-                    json.dump(merged, f, indent=2, ensure_ascii=False)
-                # Push updated names to the open control panel completer
-                self._pm_cached_leaderboard_names = list(merged)
-                if self.active_player_manager:
-                    try:
-                        self.active_player_manager._leaderboard_names_fetched.emit(merged)
-                    except RuntimeError:
-                        pass
-                print(f"Offline history: saved {len(merged)} player name(s) after archive.")
-            except Exception as e:
-                print(f"archive_current_session: could not update offline player history: {e}")
+            if history_path:
+                self._remember_offline_player_names(history_path, [player for player, _ in filtered])
 
         print(f"Archived {len(rows_to_append)} row(s) to Past Sessions for host '{host_name}'.")
         return True
+
+    def _offline_player_history_path(self):
+        selected = self.config.get("spreadsheet", {}).get("selected", {})
+        if selected.get("offline"):
+            return selected.get("json_path", _LOCAL_JSON_PATH).replace(".json", "_history.json")
+        return None
+
+    @staticmethod
+    def _remember_offline_player_names(path, names):
+        try:
+            existing = _read_offline_player_names(path)
+            merged = list(dict.fromkeys(existing + names))
+            if merged != existing:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(merged, f, indent=2, ensure_ascii=False)
+        except (OSError, ValueError) as e:
+            print(f"Error saving offline player history: {e}")
+
+    def refresh_leaderboard_names(self):
+        """Refresh autocomplete history without opening the control panel."""
+        source = self.sheet
+        leaderboard = self.leaderboard_sheet
+        history_path = self._offline_player_history_path()
+        if source is None or (history_path is None and isinstance(source, LocalScoreBoardSheet)):
+            return
+        if source is self._leaderboard_fetching:
+            return
+        self._leaderboard_fetching = source
+
+        def fetch_names():
+            names = None
+            try:
+                with self._sheet_lock:
+                    if leaderboard is not None:
+                        rows = leaderboard.get_all_values()
+                        header = [h.strip().upper() for h in rows[0]] if rows else []
+                        col = header.index("PLAYER") if "PLAYER" in header else 0
+                        names = [row[col].strip() for row in rows[1:] if len(row) > col and row[col].strip()]
+                    else:
+                        names = _read_offline_player_names(history_path) if history_path else []
+            except Exception as e:
+                print(f"Error refreshing player autocomplete: {e}")
+            self._leaderboard_names_fetched.emit(source, names)
+
+        threading.Thread(target=fetch_names, daemon=True).start()
+
+    def _on_leaderboard_names_fetched(self, source, names):
+        if source is not self._leaderboard_fetching:
+            return
+        self._leaderboard_fetching = None
+        if source is not self.sheet:
+            return
+        if names is not None:
+            self._pm_cached_leaderboard_names = names
+            self._player_names_snapshot_pending = True
+            if _write_leaderboard_names_file(names):
+                self._player_names_revision = time.time_ns()
 
     def _write_team_names_file(self):
         """Fetch team names from the Teams sheet and write to scoreboard_teams.json."""
@@ -1411,6 +1486,7 @@ class ScoreboardWindow(QWidget):
         # Command signal for thread-safe execution
         self.command_signal = CommandSignal()
         self.command_signal.execute.connect(self.execute_command)
+        self._leaderboard_names_fetched.connect(self._on_leaderboard_names_fetched)
         
         # Load configuration
         self.load_config()
@@ -1457,6 +1533,9 @@ class ScoreboardWindow(QWidget):
         # Prevents re-fetch/log spam when the control panel is closed/reopened.
         self._pm_cached_leaderboard_names = []
         self._pm_cached_team_names = []
+        self._player_names_snapshot_pending = True
+        self._player_names_revision = None
+        self._leaderboard_fetching = None
         self._app_closing = False              # Set True during full app shutdown to suppress close-event side-effects
         self.global_shortcuts_enabled = False  # Start disabled
         self.last_cached_rules = None  # Track last rules from sheet to preserve manual overrides
@@ -1506,7 +1585,7 @@ class ScoreboardWindow(QWidget):
         self.update_timer = QTimer()
         self.update_timer.timeout.connect(self.start_fetch)
         self.update_timer.start(3000)  # Update every 3 seconds
-        
+
         # Background fetcher
         self.fetcher = None
         
@@ -1542,7 +1621,7 @@ class ScoreboardWindow(QWidget):
         def merge_defaults(cfg, defaults):
             for k, v in defaults.items():
                 if k not in cfg:
-                    cfg[k] = v
+                    cfg[k] = deepcopy(v)
                 elif isinstance(v, dict) and isinstance(cfg[k], dict):
                     merge_defaults(cfg[k], v)
         if os.path.exists(CONFIG_PATH):
@@ -1559,7 +1638,7 @@ class ScoreboardWindow(QWidget):
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=4)
         else:
-            self.config = default_config
+            self.config = deepcopy(default_config)
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=4)
 
@@ -1659,7 +1738,7 @@ class ScoreboardWindow(QWidget):
                 self.leaderboard_sheet = spreadsheet.worksheet("Leaderboard")
             except Exception:
                 self.leaderboard_sheet = None
-                print("Warning: 'Leaderboard' worksheet not found — name autocomplete disabled.")
+                print("Warning: 'Leaderboard' worksheet not found — using the current roster for name autocomplete.")
             try:
                 self.player_colors_sheet = spreadsheet.worksheet("Player Colors")
             except Exception:
@@ -1669,7 +1748,7 @@ class ScoreboardWindow(QWidget):
                 self.teams_sheet = spreadsheet.worksheet("Teams")
             except Exception:
                 self.teams_sheet = None
-                print("Warning: 'Teams' worksheet not found — team autocomplete disabled.")
+                print("Warning: 'Teams' worksheet not found — using teams from the current roster for autocomplete.")
             try:
                 self.past_sessions_sheet = spreadsheet.worksheet("Past Sessions")
             except Exception:
@@ -1688,6 +1767,7 @@ class ScoreboardWindow(QWidget):
             # Sheet source changed: reset shared control-panel autocomplete caches.
             self._pm_cached_leaderboard_names = []
             self._pm_cached_team_names = []
+            self._player_names_snapshot_pending = True
             # Load full player color history in background
             threading.Thread(target=self._load_all_player_colors, daemon=True).start()
         except Exception as e:
@@ -1704,6 +1784,7 @@ class ScoreboardWindow(QWidget):
                 self.active_player_manager.reload_autocomplete()
             except RuntimeError:
                 pass
+        self.refresh_leaderboard_names()
 
     def _connect_local(self):
         """Switch to local offline mode backed by a per-sheet JSON file."""
@@ -1732,6 +1813,7 @@ class ScoreboardWindow(QWidget):
         # Data source changed: reset shared control-panel autocomplete caches.
         self._pm_cached_leaderboard_names = []
         self._pm_cached_team_names = []
+        self._player_names_snapshot_pending = True
         print(f"Local offline mode: reading/writing {json_path}")
         # Load full player color history in background
         threading.Thread(target=self._load_all_player_colors, daemon=True).start()
@@ -1741,6 +1823,7 @@ class ScoreboardWindow(QWidget):
                 self.active_player_manager.reload_autocomplete()
             except RuntimeError:
                 pass
+        self.refresh_leaderboard_names()
 
     def init_ui(self):
         """Initialize the user interface"""
@@ -2146,6 +2229,9 @@ class ScoreboardWindow(QWidget):
         """Process fetched data on main thread"""
         if not data:
             return
+        fetcher = self.sender()
+        if isinstance(fetcher, SheetFetcher) and fetcher.sheet is not self.sheet:
+            return
         
         # Extract player colors from the data (BG COLOR / TEXT COLOR header columns)
         if data and len(data) > 1:
@@ -2168,9 +2254,16 @@ class ScoreboardWindow(QWidget):
         
         # Check for changes
         if len(data) > 1:
+            _score_headers = [str(h or '').strip().upper() for h in (data[1] or [])]
+            _score_team_idx = _score_headers.index("TEAM") if "TEAM" in _score_headers else -1
             for row in data[2:]:  # Skip header rows
                 if len(row) >= 2:
                     player_name = row[1]
+                    player_team = (
+                        str(row[_score_team_idx] or '').strip()
+                        if _score_team_idx >= 0 and len(row) > _score_team_idx
+                        else ""
+                    )
                     try:
                         current_score = float(row[0])
                         if player_name in self.previous_scores:
@@ -2187,7 +2280,10 @@ class ScoreboardWindow(QWidget):
                                 self.score_deltas[player_name] = format_fraction(self.score_deltas_raw[player_name], decimal_display)
                                 self.change_timestamps[player_name] = time.time()
                                 # Log score change
-                                self.log_score_change(player_name, old_score, current_score, delta)
+                                self.log_score_change(
+                                    player_name, old_score, current_score, delta,
+                                    player_team,
+                                )
                                 # Show score popup with just this change (not accumulated)
                                 popup_setting = self.config['style']['score_popup_enabled']['selected']
                                 if not self.initial_load and popup_setting != False:
@@ -2220,7 +2316,10 @@ class ScoreboardWindow(QWidget):
                                 self.score_deltas[player_name] = format_fraction(current_score, decimal_display)
                                 self.change_timestamps[player_name] = time.time()
                                 # Log score change (from 0)
-                                self.log_score_change(player_name, 0, current_score, current_score)
+                                self.log_score_change(
+                                    player_name, 0, current_score, current_score,
+                                    player_team,
+                                )
                                 # Show score popup if enabled
                                 popup_setting = self.config['style']['score_popup_enabled']['selected']
                                 if popup_setting != False:
@@ -2254,22 +2353,13 @@ class ScoreboardWindow(QWidget):
             if self.initial_load:
                 self.initial_load = False
         
-        # Check if rules have changed on the sheet
-        sheet_rules = data[0][0] if data and len(data) > 0 else ""
-        if sheet_rules != self.last_cached_rules:
-            # Rules changed on sheet, update them
+        sheet_rules = data[0][0] if data[0] else ""
+        if not self.cached_data or sheet_rules != self.last_cached_rules:
             self.last_cached_rules = sheet_rules
-            if self.cached_data and len(self.cached_data) > 0:
-                self.cached_data[0] = data[0]
-            else:
-                self.cached_data = data
+            self.cached_data = data
         else:
-            # Rules haven't changed, preserve cached_data[0] but update rest
-            if self.cached_data and len(self.cached_data) > 0:
-                # Keep existing rules, update scores
-                self.cached_data[1:] = data[1:]
-            else:
-                self.cached_data = data
+            # Preserve manually edited rules while refreshing the player rows.
+            self.cached_data[1:] = data[1:]
         
         # Only redraw if not currently dragging
         if not self.dragging:
@@ -2372,6 +2462,7 @@ class ScoreboardWindow(QWidget):
         
         # Clear old score labels
         for label in self.score_labels:
+            self.score_grid.removeWidget(label)
             label.deleteLater()
         self.score_labels.clear()
         
@@ -2599,8 +2690,7 @@ class ScoreboardWindow(QWidget):
             
             # Check for TEAM column
             headers = display_data[0] if display_data else []
-            self.has_teams = "TEAM" in headers
-            team_col_idx = headers.index("TEAM") if self.has_teams else -1
+            team_col_idx = headers.index("TEAM") if "TEAM" in headers else -1
             
             # Find columns to exclude (COLOR columns and optionally TEAM)
             excluded_cols = set()
@@ -2608,7 +2698,7 @@ class ScoreboardWindow(QWidget):
                 if "COLOR" in header.upper():
                     excluded_cols.add(i)
             # Exclude TEAM column from extended stats
-            if self.extended_stats and self.has_teams and team_col_idx >= 0:
+            if self.extended_stats and team_col_idx >= 0:
                 excluded_cols.add(team_col_idx)
             
             # Determine column count (with extended stats, excluding filtered columns)
@@ -2641,117 +2731,62 @@ class ScoreboardWindow(QWidget):
             # Store for use during rendering
             self.score_column_width = max_score_width
             
-            current_row = 0
-            
-            if self.has_teams and team_col_idx >= 0:
-                # Only use team grouping if at least one player has a non-empty team
-                _any_team = any(
-                    len(row) > team_col_idx and row[team_col_idx].strip()
-                    for row in display_data[1:]
+            player_rows = [row for row in display_data[1:] if len(row) >= 2]
+            teams = {}
+            if team_col_idx >= 0:
+                for row in player_rows:
+                    team_name = str(row[team_col_idx] or "").strip() if len(row) > team_col_idx else ""
+                    teams.setdefault(team_name, []).append(row)
+            self.has_teams = any(teams)
+
+            hide_zeros = self.config['style'].get('hide_zero_scores', {}).get('selected', True)
+
+            def visible(row):
+                if hide_zeros:
+                    try:
+                        score = float(row[0].replace('½', '.5')) if row[0] else 0
+                        return score != 0
+                    except (ValueError, AttributeError):
+                        pass
+                return True
+
+            current_row = 1
+            if self.has_teams:
+                style = self.config['style']
+                show_team_headers = style['team_headers_enabled']['selected']
+                group_no_team = style['no_team_enabled']['selected']
+                if not group_no_team and "" in teams:
+                    teams[""] = teams.pop("")
+
+                self._add_column_header_row(headers, 0, max_cols, score_font, excluded_cols)
+                margins = self.content_layout.contentsMargins()
+                horizontal_margins = margins.left() + margins.right()
+                configured_width = int(style['scoreboard_min_width']['selected'] * self.scaling_factor)
+                header_width = max(
+                    max(self.minimumWidth(), configured_width) - horizontal_margins,
+                    self.score_grid.sizeHint().width(),
+                    0 if self.end_toggle else self.rules_width,
                 )
-                if not _any_team:
-                    self.has_teams = False
-
-            if self.has_teams and team_col_idx >= 0:
-                # Group by teams
-                teams = {}
-                header_row = display_data[0]
-                
-                for row in display_data[1:]:
-                    if len(row) > team_col_idx:
-                        team_name = row[team_col_idx].strip() if row[team_col_idx].strip() else "NO TEAM"
-                        if team_name not in teams:
-                            teams[team_name] = []
-                        teams[team_name].append(row)
-                
-                # Display the shared column headers once above all team groups
-                self._add_column_header_row(header_row, current_row, max_cols, score_font, excluded_cols)
-                current_row += 1
-
-                # Display teams
+                header_width = min(header_width, self.maximumWidth() - horizontal_margins)
                 for team_name, team_players in teams.items():
-                    # Team header with background color
-                    team_total = sum(float(row[0]) if row[0].replace('.', '', 1).replace('½', '5').isdigit() or '½' in row[0] else 0 
-                                    for row in team_players)
-                    
-                    decimal_display = self.config['style']['decimal_display']['selected']
-                    team_total_str = format_fraction(str(team_total), decimal_display)
-                    
-                    # Format team header text
-                    if self.config['style']['team_totals_enabled']['selected']:
-                        team_header = f"{team_name} [{team_total_str} PTs]"
-                    else:
-                        team_header = team_name
+                    visible_players = [row for row in team_players if visible(row)]
+                    outside_teams = not team_name and not group_no_team
+                    if show_team_headers and not outside_teams:
+                        self._add_team_header(
+                            team_name or "NO TEAM", team_players, current_row, max_cols, score_font, header_width,
+                        )
+                        current_row += 1
+                    elif visible_players and current_row > 1:
+                        self._add_team_separator(current_row, max_cols, outside_teams)
+                        current_row += 1
 
-                    # Use max width based on grid columns (span all columns)
-                    max_width = int(self.width() * 0.95) if self.width() > 0 else 800
-                    min_font_size = 8
-                    score_scale = self.config['style'].get('score_scale', {}).get('selected', 100) / 100.0
-                    max_font_size = int(22 * self.scaling_factor * score_scale)
-                    font_size = max_font_size
-                    while font_size >= min_font_size:
-                        font = QFont(score_font, font_size, QFont.Weight.Bold)
-                        metrics = QFontMetrics(font)
-                        if metrics.horizontalAdvance(team_header) <= max_width:
-                            break
-                        font_size -= 1
-                    # Create team label with best-fit font size
-                    team_label = OutlinedLabel(team_header)
-                    team_label.setFont(QFont(score_font, font_size, QFont.Weight.Bold))
-                    
-                    # Apply background color (interpolate 30% between bg and text color)
-                    bg_color = self.config['style']['background_color']['selected']
-                    text_color = self.config['style']['text_color']['selected']
-                    intensity = self.config['style']['highlight_intensity']['selected'] / 100.0
-                    team_bg_rgb = interpolate_color(bg_color, text_color, intensity)
-                    text_rgb = color_name_to_rgb(text_color)
-                    
-                    # Use current transparency setting for team header
-                    transparency = adjust_transparency(self.config['style']['default_transparency']['selected'])
-                    alpha = int(transparency * 255)
-                    
-                    team_label.setStyleSheet(f"""
-                        color: rgb({text_rgb[0]}, {text_rgb[1]}, {text_rgb[2]});
-                        background-color: rgba({team_bg_rgb[0]}, {team_bg_rgb[1]}, {team_bg_rgb[2]}, {alpha});
-                        padding: 5px 10px;
-                    """)
-                    team_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    self.score_grid.addWidget(team_label, current_row, 0, 1, max_cols)
-                    self.score_labels.append(team_label)
-                    current_row += 1
-                    
-                    # Filter out zero scores if setting is enabled
-                    hide_zeros = self.config['style'].get('hide_zero_scores', {}).get('selected', True)
-                    
-                    # Add team players
-                    for row in team_players:
-                        if hide_zeros and len(row) > 0:
-                            try:
-                                score = float(row[0].replace('½', '.5')) if row[0] else 0
-                                if score == 0:
-                                    continue
-                            except (ValueError, AttributeError):
-                                pass  # If can't parse, show the row
+                    for row in visible_players:
                         self._add_player_row(row, current_row, max_cols, score_font, text_bold, excluded_cols)
                         current_row += 1
             else:
-                # No teams - regular display
-                # Filter out zero scores if setting is enabled
-                hide_zeros = self.config['style'].get('hide_zero_scores', {}).get('selected', True)
-                
-                current_row = 0
-                for i, row in enumerate(display_data):
-                    if len(row) < 2:
-                        continue
-                    
-                    if hide_zeros and len(row) > 0:
-                        try:
-                            score = float(row[0].replace('½', '.5')) if row[0] else 0
-                            if score == 0:
-                                continue
-                        except (ValueError, AttributeError):
-                            pass  # If can't parse, show the row
-                    
+                if len(headers) >= 2:
+                    self._add_player_row(headers, 0, max_cols, score_font, text_bold, excluded_cols)
+                for row in filter(visible, player_rows):
                     self._add_player_row(row, current_row, max_cols, score_font, text_bold, excluded_cols)
                     current_row += 1
         
@@ -2849,6 +2884,63 @@ class ScoreboardWindow(QWidget):
         # Only move if position changed
         if new_x != window_rect.x() or new_y != window_rect.y():
             self.move(new_x, new_y)
+
+    def _add_team_header(self, team_name, team_players, row_idx, max_cols, score_font, header_width):
+        style = self.config['style']
+        total_suffix = ""
+        if style['team_totals_enabled']['selected']:
+            total = sum(_parse_score_label(row[0]) for row in team_players)
+            points = format_fraction(total, style['decimal_display']['selected'])
+            total_suffix = f"[{points} PTs]"
+
+        horizontal_padding = 10
+        outline_width = int(style['outline_thickness']['selected'] * self.scaling_factor)
+        max_width = max(1, header_width - 2 * horizontal_padding - outline_width)
+        score_scale = style.get('score_scale', {}).get('selected', 100) / 100.0
+        font_size = max(1, int(22 * self.scaling_factor * score_scale))
+        minimum_font_size = min(font_size, max(7, (font_size + 1) // 2))
+        font = QFont(score_font, font_size, QFont.Weight.Bold)
+        unbroken_total = total_suffix.replace(' ', '\u00a0')
+        title = f"{team_name} {unbroken_total}" if total_suffix else team_name
+        title_lines = title.splitlines()
+        metrics = QFontMetrics(font)
+        while font.pointSize() > minimum_font_size and any(
+            metrics.horizontalAdvance(line) > max_width for line in title_lines
+        ):
+            font.setPointSize(font.pointSize() - 1)
+            metrics = QFontMetrics(font)
+        title = '\n'.join(
+            _wrap_text_line(line, font, max_width) if metrics.horizontalAdvance(line) > max_width else line
+            for line in title_lines
+        )
+        # Keep the total together while wrapping, then restore its regular space for display.
+        if total_suffix:
+            title = title.replace(unbroken_total, total_suffix)
+
+        text_color = style['text_color']['selected']
+        bg_color = style['background_color']['selected']
+        intensity = style['highlight_intensity']['selected'] / 100.0
+        red, green, blue = interpolate_color(bg_color, text_color, intensity)
+        alpha = int(adjust_transparency(style['default_transparency']['selected']) * 255)
+
+        label = OutlinedLabel(title)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setFont(font)
+        label.setStyleSheet(f"""
+            color: {self.get_text_color_hex()};
+            background-color: rgba({red}, {green}, {blue}, {alpha});
+            padding: 5px {horizontal_padding}px;
+        """)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.score_grid.addWidget(label, row_idx, 0, 1, max_cols)
+        self.score_labels.append(label)
+
+    def _add_team_separator(self, row_idx, max_cols, outside_teams):
+        separator = QFrame()
+        separator.setFixedHeight(2 if outside_teams else 1)
+        separator.setStyleSheet(f"background-color: {self.get_text_color_hex()};")
+        self.score_grid.addWidget(separator, row_idx, 0, 1, max_cols)
+        self.score_labels.append(separator)
 
     def _add_column_header_row(self, header_row, row_idx, max_cols, score_font, excluded_cols):
         header_bold = self.config['style'].get('header_bold', {}).get('selected', True)
@@ -4023,6 +4115,8 @@ class ScoreboardWindow(QWidget):
                 threading.Thread(target=self.set_team_on_sheet, args=(data[0], data[1]), daemon=True).start()
         elif command == "get_team_names":
             threading.Thread(target=self._write_team_names_file, daemon=True).start()
+        elif command == "refresh_player_names":
+            self.refresh_leaderboard_names()
         elif command == "rename_player":
             if data and len(data) == 2:
                 threading.Thread(target=self.rename_player_on_sheet, args=(data[0], data[1]), daemon=True).start()
@@ -4727,6 +4821,10 @@ class ConfigDialog(QDialog):
             ('text_bold',              'Bold Scores'),
             ('show_score_changes',     'Show Score Changes'),
             ('highlight_player_colors','Player Colors'),
+        ], tt)
+        self._add_bool_row(sec, [
+            ('team_headers_enabled',   'Team Headers'),
+            ('no_team_enabled',        'No Team'),
             ('team_totals_enabled',    'Team Totals'),
         ], tt)
 
@@ -5134,7 +5232,9 @@ class ConfigDialog(QDialog):
             "outline_thickness":       "Thickness of text outlines (0 = disabled, 1-10 pixels).",
             "align_gap":               "Leave a gap from the screen edge when aligning left/right.",
             "keep_on_screen":          "Automatically adjust position to keep the scoreboard on screen.",
-            "team_totals_enabled":     "Show team total points in team mode.",
+            "team_headers_enabled":    "Show a heading for each team. Turn off to use one column header with dividers between groups.",
+            "no_team_enabled":         "Group unassigned players under NO TEAM when teams are in use. Turn off to list them below the teams.",
+            "team_totals_enabled":     "Show total points in each team heading.",
             "background_color":        "Set the background color of the scoreboard.",
             "text_color":              "Set the text color for the scoreboard.",
             "highlight_intensity":     "Adjust the intensity of the score change player highlight color.",
@@ -5862,13 +5962,27 @@ class ConfigDialog(QDialog):
 # ========== PLAYER MANAGER DIALOG ==========
 _LEADERBOARD_NAMES_FILE = os.path.join(SCOREBOARD_DATA_DIR, "scoreboard_leaderboard.json")
 
+def _read_offline_player_names(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            names = json.load(f)
+    except FileNotFoundError:
+        return []
+    if not isinstance(names, list):
+        return []
+    return [name.strip() for name in names if isinstance(name, str) and name.strip()]
+
 def _write_leaderboard_names_file(names):
     """Write the leaderboard name list to a shared file for other processes (e.g. web server)."""
+    temp_path = f"{_LEADERBOARD_NAMES_FILE}.{os.getpid()}.tmp"
     try:
-        with open(_LEADERBOARD_NAMES_FILE, "w", encoding="utf-8") as f:
+        with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(names, f, ensure_ascii=False)
-    except Exception as e:
+        os.replace(temp_path, _LEADERBOARD_NAMES_FILE)
+        return True
+    except OSError as e:
         print(f"Warning: could not write leaderboard names file: {e}")
+        return False
 
 
 def _pm_format_score(score):
@@ -6425,8 +6539,7 @@ class PastSessionsDialog(QDialog):
 class PlayerManagerDialog(QDialog):
     """Non-modal window for editing player names and adjusting scores."""
 
-    _leaderboard_names_fetched = pyqtSignal(list)
-    _teams_fetched             = pyqtSignal(list)
+    _teams_fetched             = pyqtSignal(object, list)
     _DARK_STYLE = """
         PlayerManagerDialog, QWidget {
             background-color: #1e1e1e;
@@ -6497,9 +6610,14 @@ class PlayerManagerDialog(QDialog):
         self._delay_together = bool(scoreboard_window.config['style'].get('delta_delay_together', {}).get('selected', False))
         self._auto_send      = bool(scoreboard_window.config['style'].get('delta_auto_send', {}).get('selected', True))
 
-        # Autocomplete caches — shared across dialog reopen via parent window
-        self._cached_leaderboard_names: list = list(getattr(self.sb, '_pm_cached_leaderboard_names', []) or [])
+        # The scoreboard refreshes the shared player history independently.
+        self._name_completer_model = QStringListModel(self)
+        self._name_completer_model.setStringList(self.sb._pm_cached_leaderboard_names)
         self._cached_team_names: list = list(getattr(self.sb, '_pm_cached_team_names', []) or [])
+        self._team_names_model = QStringListModel(self)
+        self._teams_fetched.connect(self._on_teams_fetched)
+        if not self._cached_team_names:
+            threading.Thread(target=self._fetch_team_names, daemon=True).start()
 
         # Persistent outer layout — never recreated
         self._outer_layout = QVBoxLayout(self)
@@ -6809,21 +6927,11 @@ class PlayerManagerDialog(QDialog):
         self._new_name.setPlaceholderText("Player name")
         self._new_name.setFont(QFont("Segoe UI", self._sf(self._base_font_s)))
         self._new_name.setFixedHeight(self._s(self._base_add_h))
-        self._name_completer_model = QStringListModel(self._cached_leaderboard_names)
         self._name_completer = QCompleter(self._name_completer_model, self._new_name)
         self._name_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._name_completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self._name_completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         self._new_name.setCompleter(self._name_completer)
-        self._leaderboard_names_fetched.connect(self._name_completer_model.setStringList)
-        if not self._cached_leaderboard_names:
-            threading.Thread(target=self._fetch_leaderboard_names, daemon=True).start()
-
-        # Team autocomplete model (used in the burger menu Set Team dialog)
-        self._team_names_model = QStringListModel(self._cached_team_names)
-        self._teams_fetched.connect(self._team_names_model.setStringList)
-        if not self._cached_team_names:
-            threading.Thread(target=self._fetch_team_names, daemon=True).start()
 
         add_btn = QPushButton("＋ Add")
         add_btn.setFont(QFont("Segoe UI", self._sf(self._base_font_s)))
@@ -6834,26 +6942,30 @@ class PlayerManagerDialog(QDialog):
         add_btn.clicked.connect(self._add_player)
         self._new_name.returnPressed.connect(self._add_player)
 
-        from PyQt6.QtWidgets import QToolButton
+        add_row.addWidget(self._new_name, 1)
+        add_row.addWidget(self._autocomplete_dropdown(self._new_name, "Show all players"))
+        add_row.addWidget(add_btn)
+        root.addLayout(add_row)
+
+        self._outer_layout.addWidget(self._content_widget)
+
+    def _autocomplete_dropdown(self, edit, tooltip):
         arrow_btn = QToolButton()
         arrow_btn.setText("▾")
         arrow_btn.setFixedHeight(self._s(self._base_add_h))
         arrow_btn.setFixedWidth(self._s(22))
         arrow_btn.setAutoRaise(True)
         arrow_btn.setStyleSheet("QToolButton { color:#888; font-size:11px; border:1px solid #444; border-radius:3px; background:#2a2a2a; } QToolButton:hover { color:#ccc; background:#333; }")
-        arrow_btn.setToolTip("Show all players")
-        def _show_all_names():
-            self._new_name.setFocus()
-            self._name_completer.setCompletionPrefix("")
-            self._name_completer.complete()
-        arrow_btn.clicked.connect(_show_all_names)
+        arrow_btn.setToolTip(tooltip)
 
-        add_row.addWidget(self._new_name, 1)
-        add_row.addWidget(arrow_btn)
-        add_row.addWidget(add_btn)
-        root.addLayout(add_row)
+        def show_all():
+            edit.setFocus()
+            completer = edit.completer()
+            completer.setCompletionPrefix("")
+            completer.complete()
 
-        self._outer_layout.addWidget(self._content_widget)
+        arrow_btn.clicked.connect(show_all)
+        return arrow_btn
 
     # ------------------------------------------------------------------
     # Data helpers
@@ -6880,6 +6992,31 @@ class PlayerManagerDialog(QDialog):
                     score = 0.0
                 result.append((name, score))
         return result
+
+    def _get_player_teams(self):
+        """Read player team assignments from the current scoreboard rows."""
+        data = self.sb.cached_data
+        if not data or len(data) < 3:
+            return {}
+        headers = [str(header or "").strip().upper() for header in data[1]]
+        if "TEAM" not in headers:
+            return {}
+        team_col = headers.index("TEAM")
+        name_col = headers.index("PLAYER") if "PLAYER" in headers else 1
+        last_col = max(name_col, team_col)
+        teams = {}
+        for row in data[2:]:
+            if len(row) <= last_col:
+                continue
+            name = str(row[name_col] or "").strip()
+            team = str(row[team_col] or "").strip()
+            if name and team:
+                teams[name] = team
+        return teams
+
+    def _update_team_names(self, player_teams):
+        names = dict.fromkeys([*self._cached_team_names, *player_teams.values()])
+        self._team_names_model.setStringList(sorted(names, key=str.casefold))
 
     # ------------------------------------------------------------------
     # Player list rebuild
@@ -7286,25 +7423,6 @@ class PlayerManagerDialog(QDialog):
             open(os.path.join(SCOREBOARD_DATA_DIR, "score_changes.json"), "w", encoding="utf-8").close()
         except Exception as e:
             print(f"Error clearing score history: {e}")
-        # For offline sheets: snapshot current player names to history before wiping
-        sel = self.sb.config.get("spreadsheet", {}).get("selected", {})
-        if sel.get("offline"):
-            try:
-                # Use pre-clear snapshot so names are preserved even after optimistic UI wipe.
-                current_names = list(names_before_clear)
-                json_path = sel.get("json_path", _LOCAL_JSON_PATH)
-                hist_path = json_path.replace(".json", "_history.json")
-                existing = []
-                if os.path.exists(hist_path):
-                    with open(hist_path, "r", encoding="utf-8") as f:
-                        existing = json.load(f)
-                merged = list(dict.fromkeys(existing + [n for n in current_names if n]))
-                with open(hist_path, "w", encoding="utf-8") as f:
-                    json.dump(merged, f, indent=2, ensure_ascii=False)
-                print(f"Offline history: saved {len(merged)} player name(s).")
-                self._leaderboard_names_fetched.emit(merged)
-            except Exception as e:
-                print(f"Error saving offline player history: {e}")
         threading.Thread(target=self.sb.remove_all_players_from_sheet, daemon=True).start()
 
     def _apply_delta(self, player_name, delta):
@@ -7600,20 +7718,27 @@ class PlayerManagerDialog(QDialog):
 
     def _set_player_team(self, player_name):
         """Open a dialog with autocomplete to set a team for this player."""
+        player_teams = self._get_player_teams()
+        self._update_team_names(player_teams)
+
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Set Team \u2014 {player_name}")
         dlg.setModal(True)
         dlg.setStyleSheet(self._DARK_STYLE)
         lyt = QVBoxLayout(dlg)
         lyt.addWidget(QLabel(f"Team for <b>{player_name}</b>:"))
-        team_edit = QLineEdit()
+        team_edit = QLineEdit(player_teams.get(player_name, ""))
         team_edit.setPlaceholderText("Team name")
+        team_edit.setFixedHeight(self._s(self._base_add_h))
         completer = QCompleter(self._team_names_model, team_edit)
         completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         completer.setFilterMode(Qt.MatchFlag.MatchContains)
         completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         team_edit.setCompleter(completer)
-        lyt.addWidget(team_edit)
+        team_row = QHBoxLayout()
+        team_row.addWidget(team_edit, 1)
+        team_row.addWidget(self._autocomplete_dropdown(team_edit, "Show all teams"))
+        lyt.addLayout(team_row)
         btn_row = QHBoxLayout()
         ok_btn     = QPushButton("Set")
         cancel_btn = QPushButton("Cancel")
@@ -7621,59 +7746,20 @@ class PlayerManagerDialog(QDialog):
         btn_row.addWidget(cancel_btn)
         lyt.addLayout(btn_row)
 
-        def on_ok():
+        ok_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
+        team_edit.returnPressed.connect(dlg.accept)
+        team_edit.setFocus()
+        team_edit.selectAll()
+        dlg.resize(300, 120)
+
+        if dlg.exec():
             team = team_edit.text().strip()
-            dlg.accept()
             threading.Thread(
                 target=self.sb.set_team_on_sheet,
                 args=(player_name, team), daemon=True
             ).start()
-
-        ok_btn.clicked.connect(on_ok)
-        cancel_btn.clicked.connect(dlg.reject)
-        team_edit.returnPressed.connect(on_ok)
-        dlg.resize(300, 120)
-        dlg.exec()
-
-    def _fetch_leaderboard_names(self):
-        """Fetch player names from the Leaderboard sheet in a background thread and update the completer."""
-        try:
-            lb = self.sb.leaderboard_sheet
-            if not lb:
-                # Offline mode: load from local history file instead
-                sel = self.sb.config.get("spreadsheet", {}).get("selected", {})
-                if sel.get("offline"):
-                    json_path = sel.get("json_path", _LOCAL_JSON_PATH)
-                    hist_path = json_path.replace(".json", "_history.json")
-                    try:
-                        if os.path.exists(hist_path):
-                            with open(hist_path, "r", encoding="utf-8") as f:
-                                names = json.load(f)
-                            if names:
-                                print(f"Offline player autocomplete: loaded {len(names)} names from history.")
-                                self._cached_leaderboard_names = names
-                                self.sb._pm_cached_leaderboard_names = list(names)
-                                self._leaderboard_names_fetched.emit(names)
-                                _write_leaderboard_names_file(names)
-                    except Exception as he:
-                        print(f"Error reading offline player history: {he}")
-                else:
-                    print("Leaderboard sheet not connected — skipping name autocomplete.")
-                return
-            rows = lb.get_all_values()
-            if not rows:
-                return
-            header = [h.strip().upper() for h in rows[0]]
-            col = header.index("PLAYER") if "PLAYER" in header else 0
-            names = [row[col].strip() for row in rows[1:] if len(row) > col and row[col].strip()]
-            print(f"Leaderboard autocomplete: loaded {len(names)} names.")
-            if names:
-                self._cached_leaderboard_names = names
-                self.sb._pm_cached_leaderboard_names = list(names)
-                self._leaderboard_names_fetched.emit(names)
-                _write_leaderboard_names_file(names)
-        except Exception as e:
-            print(f"Error fetching leaderboard names: {e}")
+        dlg.deleteLater()
 
     def _fetch_team_names(self):
         """Fetch team names from the Teams sheet for autocomplete."""
@@ -7688,26 +7774,26 @@ class PlayerManagerDialog(QDialog):
             header = [h.strip().upper() for h in rows[0]]
             col = header.index("TEAM") if "TEAM" in header else 0
             names = [row[col].strip() for row in rows[1:] if len(row) > col and row[col].strip()]
-            # If there's only one row or no header, treat all rows as names
-            if not names and rows:
+            # Keep the fallback for a headerless list with a single team name.
+            if not names and "TEAM" not in header:
                 names = [row[0].strip() for row in rows if row and row[0].strip()]
             print(f"Team autocomplete: loaded {len(names)} teams.")
-            if names:
-                self._cached_team_names = names
-                self.sb._pm_cached_team_names = list(names)
-                self._teams_fetched.emit(names)
+            self._teams_fetched.emit(ts, names)
         except Exception as e:
             print(f"Error fetching team names: {e}")
 
+    def _on_teams_fetched(self, sheet, names):
+        if sheet is self.sb.teams_sheet:
+            self._cached_team_names = names
+            self.sb._pm_cached_team_names = list(names)
+            self._update_team_names(self._get_player_teams())
+
     def reload_autocomplete(self):
-        """Clear and re-fetch both player-name and team autocomplete lists (called on sheet change)."""
-        self._cached_leaderboard_names = []
+        """Clear suggestions on sheet change and reload the saved team list."""
         self._cached_team_names = []
-        self.sb._pm_cached_leaderboard_names = []
         self.sb._pm_cached_team_names = []
         self._name_completer_model.setStringList([])
         self._team_names_model.setStringList([])
-        threading.Thread(target=self._fetch_leaderboard_names, daemon=True).start()
         threading.Thread(target=self._fetch_team_names, daemon=True).start()
 
     @staticmethod
@@ -8426,6 +8512,8 @@ def listen_for_commands(window):
                     print(f"PLAYER_SET_TEAM parse error: {parse_err}")
             elif data == "[GET_TEAM_NAMES]":
                 window.command_signal.execute.emit("get_team_names", None)
+            elif data == "[REFRESH_PLAYER_NAMES]":
+                window.command_signal.execute.emit("refresh_player_names", None)
             elif "[PLAYER_RENAME]" in data:
                 # Format: [PLAYER_RENAME][OLD]{old}[NEW]{new}
                 try:
