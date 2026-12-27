@@ -3,7 +3,7 @@ Universal Scoreboard
 Created by Ramun Flame
 """
 
-VERSION = "16.2"
+VERSION = "16.2.1"
 
 _GITHUB_REPO   = "ualkotob/universal-scoreboard"
 _API_URL       = f"https://api.github.com/repos/{_GITHUB_REPO}/releases/latest"
@@ -2463,6 +2463,7 @@ class ScoreboardWindow(QWidget):
         # Clear old score labels
         for label in self.score_labels:
             self.score_grid.removeWidget(label)
+            label.hide()
             label.deleteLater()
         self.score_labels.clear()
         
@@ -2478,6 +2479,7 @@ class ScoreboardWindow(QWidget):
             self.rules_text_container.hide()
             if hasattr(self, 'rules_labels'):
                 for label in self.rules_labels:
+                    label.hide()
                     label.deleteLater()
                 self.rules_labels = []
             self.rules_width = 0
@@ -2507,6 +2509,7 @@ class ScoreboardWindow(QWidget):
 
                 if hasattr(self, 'rules_labels'):
                     for label in self.rules_labels:
+                        label.hide()
                         label.deleteLater()
                     self.rules_labels.clear()
                 else:
@@ -2612,6 +2615,7 @@ class ScoreboardWindow(QWidget):
 
                 if hasattr(self, 'rules_labels'):
                     for label in self.rules_labels:
+                        label.hide()
                         label.deleteLater()
                     self.rules_labels.clear()
                 else:
@@ -2653,6 +2657,7 @@ class ScoreboardWindow(QWidget):
 
             if hasattr(self, 'rules_labels'):
                 for label in self.rules_labels:
+                    label.hide()
                     label.deleteLater()
                 self.rules_labels.clear()
             else:
@@ -2805,6 +2810,12 @@ class ScoreboardWindow(QWidget):
         
         # Update text outlines for all labels
         self.update_label_outlines()
+        
+        # Qt shows widgets added to a layout only on a later event, and hidden widgets
+        # don't count towards the size. A resize still pending from another redraw could
+        # run in between and shrink the board to nothing for a frame, so show them now.
+        for label in self.score_labels + self.rules_labels:
+            label.show()
         
         # Manually resize to fit content without Qt's built-in size limits
         QTimer.singleShot(0, self._resize_to_contents)
